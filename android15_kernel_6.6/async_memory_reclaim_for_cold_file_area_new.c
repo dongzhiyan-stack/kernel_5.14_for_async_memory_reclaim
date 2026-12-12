@@ -64,6 +64,8 @@
 #include "async_memory_reclaim_for_cold_file_area.h"
 #include <linux/reboot.h>
 
+#include <linux/mmzone.h>
+
 #define AGE_DX_CHANGE_REFAULT_SLIGHT 0 
 #define AGE_DX_CHANGE_REFAULT_SERIOUS 1
 #define AGE_DX_CHANGE_REFAULT_CRITIAL 2
@@ -112,6 +114,44 @@ unsigned long async_memory_reclaim_status = 0;
 
 char file_area_page_count[16] = {0,1,1,2,1,2,2,3,1,2,2,3,2,3,3,4};
 
+#ifndef CONFIG_ARM64
+unsigned int mgrlu_check_async_thread_max_tier;
+#endif
+static inline bool folio_is_in_young_gen(struct folio *folio)
+{
+#ifdef CONFIG_ARM64	
+	struct lruvec *lruvec = folio_lruvec(folio);
+
+	return (folio_lru_gen(folio)  == lru_gen_from_seq(READ_ONCE(lruvec->lrugen.max_seq)));
+#else
+	return 0;
+#endif
+}
+unsigned long tmp_buf[5];
+static inline int check_file_area_young_folio_count(struct file_area *p_file_area)
+{
+	int i;
+	int young_page_count = 0;
+	int mapped_count = 0;
+
+	memset(tmp_buf,-1,sizeof(tmp_buf));
+
+	for(i = 0;i < PAGE_COUNT_IN_AREA;i ++){
+		struct folio *folio = p_file_area->pages[i];
+		if(folio && !xa_is_value(folio)){
+			if(folio_mapped(folio))
+				mapped_count ++;
+
+			if(folio_is_in_young_gen(folio))
+				young_page_count ++;
+
+			tmp_buf[i] = folio->flags;
+		}
+	}
+	tmp_buf[4] = mapped_count;
+	return young_page_count;
+}
+
 /*总内存zone 2G时就没有normal zone*/
 //#define is_memory_idle_but_normal_zone_memory_tiny(p_hot_cold_file_global) (p_hot_cold_file_global->normal_zone && IS_MEMORY_ENOUGH(p_hot_cold_file_global) && zone_page_state(p_hot_cold_file_global->normal_zone, NR_FREE_PAGES) < p_hot_cold_file_global->normal_zone_high_wmark_reclaim)
 #define is_memory_idle_but_normal_zone_memory_tiny(p_hot_cold_file_global) (IS_MEMORY_ENOUGH(p_hot_cold_file_global) && zone_page_state(p_hot_cold_file_global->zone[MAX_PAGES_ZONE], NR_FREE_PAGES) < p_hot_cold_file_global->max_zone_high_wmark_tiny)
@@ -153,6 +193,7 @@ unsigned int xarray_tree_node_cache_hit;
 int open_file_area_printk = 0;
 int open_file_area_printk_important = 0;
 int warm_list_printk = 0;
+unsigned int async_thread_check_mglru_folio_workingset;
 
 static void change_global_age_dx(struct hot_cold_file_global *p_hot_cold_file_global);
 static void change_global_age_dx_for_mmap_file(struct hot_cold_file_global *p_hot_cold_file_global);
@@ -165,6 +206,9 @@ inline static void check_mapcount_file_area_and_file_stat(struct hot_cold_file_g
 static void file_stat_other_list_file_area_solve_common(struct hot_cold_file_global *p_hot_cold_file_global,struct file_stat_base *p_file_stat_base,struct file_area *p_file_area,unsigned int file_area_type,unsigned int file_type);
 int cold_file_area_delete_quick(struct hot_cold_file_global *p_hot_cold_file_global,struct file_stat_base *p_file_stat_base,struct file_area *p_file_area);
 void get_file_area_age_mmap(struct file_stat_base *p_file_stat_base,struct file_area *p_file_area,struct hot_cold_file_global *p_hot_cold_file_global,char *file_stat_changed,/*unsigned int file_stat_list_type,*/unsigned int file_type,char is_global_file_stat);
+void get_file_area_age_mmap(struct file_stat_base *p_file_stat_base,struct file_area *p_file_area,struct hot_cold_file_global *p_hot_cold_file_global,char *file_stat_changed,unsigned int file_type,char is_global_file_stat);
+inline static void move_file_area_to_dst_list(struct file_area *p_file_area,struct list_head *file_area_list_head,unsigned char list_num,unsigned char new_access_count);
+inline static void move_up_file_area_to_dst_list(struct file_area *p_file_area,struct list_head *file_area_list_up_head,struct file_stat_base *p_file_stat_base,unsigned char list_num,unsigned char new_access_count);
 
 struct age_dx_param{
 	unsigned int file_area_temp_to_cold_age_dx;
@@ -231,6 +275,44 @@ struct mmap_file_area_scan_parm{
 	int mapcount_file_area;
 	int mmap_page_count;
 };
+static inline bool mmap_file_area_is_in_around(struct hot_cold_file_global *p_hot_cold_file_global,struct file_area *p_file_area)
+{
+	if(file_area_in_around_set(p_file_area)){
+		/* 如果file_area自上次标记around_set后，在60个周期内再次被遍历，则直接return，不再执行folio_in_file_area_clear_young_ptes()探测page的pte
+		 * 但是安卓环境内存太紧缺，现在调小为3分钟，即18*/
+		if(p_hot_cold_file_global->global_age - p_file_area->file_area_age < MMAP_PAGE_AROUND_AGE_DX)
+			return true;
+
+		clear_file_area_in_around_set(p_file_area);
+	}
+	return  false;
+}
+static inline void folio_inc_refs_to_max(struct folio *folio)
+{
+#ifdef CONFIG_ARM64	
+	unsigned long new_flags, old_flags = READ_ONCE(folio->flags);
+
+        if(!lru_gen_enabled() || ((old_flags & LRU_REFS_MASK) == LRU_REFS_MASK && folio_test_workingset(folio)))
+		return;
+
+	/* mgrlu检测该folio pte access bit置1，清理掉pte access bit，故意设置workingset给我的异步内存回收线程看，
+	 * 防止pte access bit被mglru清理，而错误当成冷页而回收。但是现在异步内存回收线程再次检测到该page的pte access bit置1了，
+	 * 就清理掉workset标记，否则内存回收时遇到这种page有workingset标记就不能回收了------现在改为设置folio的referenced标记了.
+	 * 但是，单独设置一个workingset标记，将来mgrlu在sort_folio()函数看到folio有workingset标记并且folio的REFS是最大，于是直接
+	 * 把folio移动到max seq链表。这是把异步内存回收线程探测到的热folio传递给了mglru，作为两种内存回收算法共享热folio的机制*/
+
+	if(folio_test_referenced(folio))
+		folio_clear_referenced(folio);
+
+	folio_set_workingset(folio);
+	/* see the comment on MAX_NR_TIERS */
+	do {
+		new_flags = (old_flags | LRU_REFS_MASK);
+	} while (!try_cmpxchg(&folio->flags, &old_flags, new_flags));
+#else
+
+#endif
+}
 /**
  *  * folio_in_file_area_look_around_pvmw - 扫描当前 PMD 内属于本 area 的 4K PTE
  *  * @pvmw: 已定位、已持 ptl 的页表walk上下文
@@ -354,6 +436,9 @@ static void folio_in_file_area_look_around(struct page_vma_mapped_walk *pvmw,str
 
 		//printk("%s folio:0x%llx index:%ld young:%d file_area_offset_in_file_area_array:%d base_index:%ld pgoff:%ld\n",__func__,(u64)folio,folio->index,young,file_area_offset_in_file_area_array,folio_in_file_area_ctl->base_index,pgoff);
 		if (young){
+                        /* 如果我的异步内存回收进程清理掉了page 的pte access bit则要设置page的refs最大，这样mglru扫描到该page才不会回收该page，
+			 * 否则mglru在sort_folio()函数扫描到该page没有pte置1，就要回收这个page了。导致我判断page为热页但mglru误判为冷页而回收的问题*/
+			folio_inc_refs_to_max(folio);
 			folio_in_file_area_ctl->file_area_array[file_area_offset_in_file_area_array].scan_active_page_count_one_file_area ++;
 		}
 	}
@@ -578,7 +663,7 @@ int folio_in_file_area_clear_young_ptes(struct hot_cold_file_global *p_hot_cold_
 				file_area_access_freq_set(p_file_area,new_freq);
 			}
 			if(file_stat_in_test_base(p_file_stat_base))
-				printk("%s file_stat:0x%llx file_area:0x%llx file_area_index:%d scan_active_page_count_one_file_area:%d scan_mmap_page_count_one_file_area:%d access_freq:%d\n",__func__,(u64)p_file_stat_base,(u64)p_file_area,p_file_area->start_index,folio_in_file_area_ctl.file_area_array[i].scan_active_page_count_one_file_area,folio_in_file_area_ctl.file_area_array[i].scan_mmap_page_count_one_file_area,file_area_access_freq(p_file_area));
+				printk("%s file_stat:0x%llx 0x%x file_area:0x%llx status:0x%x index:%d scan_active_page_count_one_file_area:%d scan_mmap_page_count_one_file_area:%d access_freq:%d young_page_count:%d folio flags:0x%lx 0x%lx 0x%lx 0x%lx mmap_count:%ld\n",__func__,(u64)p_file_stat_base,p_file_stat_base->file_stat_status,(u64)p_file_area,p_file_area->file_area_state,p_file_area->start_index,folio_in_file_area_ctl.file_area_array[i].scan_active_page_count_one_file_area,folio_in_file_area_ctl.file_area_array[i].scan_mmap_page_count_one_file_area,file_area_access_freq(p_file_area),check_file_area_young_folio_count(p_file_area),tmp_buf[0],tmp_buf[1],tmp_buf[2],tmp_buf[3],tmp_buf[4]);
 
 			/* 进入到这里说明，file_area0、file_area1、file_area2、file_area3 扫描到了至少一个有效folio，该folio肯定被mmap映射，
 			 * 并探测到了pte。于是设置file_area1、file_area2、file_area3的in_around_set标记，异步内存回收线程将来
@@ -587,7 +672,9 @@ int folio_in_file_area_clear_young_ptes(struct hot_cold_file_global *p_hot_cold_
 			 * 但是要立即清理到file_area的in_around_set标记，保证下轮在traverse_file_stat_multi_level_warm_list函数里，再
 			 * 扫描到file_area1~file_area3，就按照正常的file_area处理。注意，现在不标记file_area0的in_around_set标记，因为它是
 			 * folio_in_file_area_clear_young_ptes函数里主动扫描的，file_area1~3 是顺带扫描的*/
-			if(0 != i){
+			/*现在决定对所有扫描过的file_area都设置in_around_set标记，在未来的几分钟内都不在扫描这个file_area*/
+			//if(0 != i){
+			{
 				set_file_area_in_around_set(p_file_area);
 
 
@@ -2143,7 +2230,7 @@ inline void hot_file_update_file_status(struct address_space *mapping,struct fil
                 if(file_area_page_is_read(p_file_area))
 		    file_area_access_freq_inc(p_file_area);
 
-		strncpy(p_file_stat_base->access_process_name,current->comm,TASK_COMM_LEN - 1);
+		//strncpy(p_file_stat_base->access_process_name,current->comm,TASK_COMM_LEN - 1);
 	}
 
 	/*if(p_file_area->file_area_age > 30 && 0 == test_bit(ASYNC_THREAD_SAVE_PANIC_INFO, &async_memory_reclaim_status)){
@@ -2580,6 +2667,7 @@ void get_file_area_age_mmap(struct file_stat_base *p_file_stat_base,struct file_
 	//int scan_page_interval = SCAN_PAGE_INTERVAL_IN_FILE_AREA;
 	//int scan_page_count = 0;
 	struct mmap_file_area_scan_parm mmap_file_area_scan_parm;
+	struct file_stat *p_file_stat;
 	//unsigned int age_dx;
 	/*普通文件直接从file_stat_base->mapping获取mapping，global_file_stat->mapping始终是NULL*/
 	//struct address_space *mapping = p_file_stat_base->mapping;
@@ -2739,12 +2827,16 @@ next_folio:
 	 * if(file_area_in_around_set(p_file_area)) return 返回。是否有必要这样做？为了保证mapcount file_area能被及时识别到，
 	 * 还是把这段代码移动到folio_in_file_area_clear_young_ptes了。或者只有内存紧张时才直接return，方便尽快内存回收???????*/
 #if 1
-	if(file_area_in_around_set(p_file_area)){
-		clear_file_area_in_around_set(p_file_area);
-		/*如果file_area自上次标记around_set后，在60个周期内再次被遍历，则直接return，不再执行folio_in_file_area_clear_young_ptes()探测page的pte*/
-		if(p_hot_cold_file_global->global_age - p_file_area->file_area_age < 60)
+	/*if(file_area_in_around_set(p_file_area)){
+		// 如果file_area自上次标记around_set后，在60个周期内再次被遍历，则直接return，不再执行folio_in_file_area_clear_young_ptes()探测page的pte
+		// 但是安卓环境内存太紧缺，现在调小为3分钟，即18/
+		if(p_hot_cold_file_global->global_age - p_file_area->file_area_age < MMAP_PAGE_AROUND_AGE_DX)
 		    return;
-	}
+
+		clear_file_area_in_around_set(p_file_area);
+	}*/
+	if(mmap_file_area_is_in_around(p_hot_cold_file_global,p_file_area))
+		return;
 #endif
 
         /*file_area没有page直接return返回，否则mmap文件的file_area因为没有page会被设置错误in_cache属性，后续就不再探测file_area的page的pte而获取file_area的age了*/
@@ -2850,6 +2942,18 @@ next_folio:
 		/*mmap文件的file_area，没有一个mmap file_area，那就要标记in_cache*/
 		if(file_stat_in_mmap_file_base(p_file_stat_base) && !file_area_in_cache(p_file_area)){
 			set_file_area_in_cache(p_file_area);
+			if(FILE_STAT_NORMAL == file_type && p_hot_cold_file_global->safe_list_move_file_area){
+				if(file_stat_in_file_stat_tiny_small_file_head_list_base(p_file_stat_base) || file_stat_in_file_stat_small_file_head_list_base(p_file_stat_base))
+					panic("%s file_stat:0x%llx status:0x%x file_area:0x%llx status:0x%x age:%d global_age:%d set cache but not normall file\n",__func__,(u64)p_file_stat_base,p_file_stat_base->file_stat_status,(u64)p_file_area,p_file_area->file_area_state,p_file_area->file_area_age,p_hot_cold_file_global->global_age);
+
+				p_file_stat = container_of(p_file_stat_base,struct file_stat,file_stat_base);
+				/*安卓场景mmap文件有大量的cache folio，移动到file_stat->file_area_in_cache链表单独管理。并且file_stat_changed置1，表示移动到其他file_stat的链表了*/
+				/*这里移动file_area，如果file_area在file_stat->temp链表怎么办?现在的代码不会这样，但是总得防护这种情况吧???????????还有，如果此时在
+				 * 遍历file_stat->free链表的file_area怎么办？该file_area会在add_folio函数里并发list_move。于是引入safe_list_move_file_area*/
+				list_move(&p_file_area->file_area_list,&p_file_stat->file_area_in_cache);
+				*file_stat_changed = 1;
+			}
+
 			if(file_stat_in_test_base(p_file_stat_base))
 				printk("%s file_stat:0x%llx status:0x%x file_area:0x%llx status:0x%x age:%d global_age:%d set cache\n",__func__,(u64)p_file_stat_base,p_file_stat_base->file_stat_status,(u64)p_file_area,p_file_area->file_area_state,p_file_area->file_area_age,p_hot_cold_file_global->global_age);
 		}
@@ -2861,6 +2965,18 @@ next_folio:
 		/*mmap文件的file_area，之前没有mmap page而标记了in_cache，但是现在有mmap page了，那就清理掉in_cache标记*/
 		if(file_stat_in_mmap_file_base(p_file_stat_base) && file_area_in_cache(p_file_area)){
 			clear_file_area_in_cache(p_file_area);
+			if(FILE_STAT_NORMAL == file_type && p_hot_cold_file_global->safe_list_move_file_area){
+				if(file_stat_in_file_stat_tiny_small_file_head_list_base(p_file_stat_base) || file_stat_in_file_stat_small_file_head_list_base(p_file_stat_base))
+					panic("%s file_stat:0x%llx status:0x%x file_area:0x%llx status:0x%x age:%d global_age:%d clear cache but not normall file\n",__func__,(u64)p_file_stat_base,p_file_stat_base->file_stat_status,(u64)p_file_area,p_file_area->file_area_state,p_file_area->file_area_age,p_hot_cold_file_global->global_age);
+
+				p_file_stat = container_of(p_file_stat_base,struct file_stat,file_stat_base);
+				file_area_access_freq_clear(p_file_area);
+			        list_num_update(p_file_area,POS_WARM);
+				/*安卓场景mmap文件有大量的cache folio，移动到file_stat->file_area_in_cache链表单独管理。并且file_stat_changed置1，表示移动到其他file_stat的链表了*/
+				list_move(&p_file_area->file_area_list,&p_file_stat->file_area_warm);
+				*file_stat_changed = 1;
+			}
+
 			if(file_stat_in_test_base(p_file_stat_base))
 				printk("%s file_stat:0x%llx status:0x%x file_area:0x%llx status:0x%x age:%d global_age:%d clear cache\n",__func__,(u64)p_file_stat_base,p_file_stat_base->file_stat_status,(u64)p_file_area,p_file_area->file_area_state,p_file_area->file_area_age,p_hot_cold_file_global->global_age);
 		}
@@ -2947,7 +3063,7 @@ static void all_file_stat_reclaim_pages_counter(struct hot_cold_file_global *p_h
 			panic("%s p_file_stat:0x%llx file_stat_list_type:0x%x error\n",__func__,(u64)p_file_stat_base,file_stat_list_type);
 	}
 }
-#define too_much_invalid_file_area(scan_file_area_count_in_reclaim,scan_warm_file_area_count,zero_page_file_area_count,scan_file_area_count_reclaim_fail,fail_reclaim_file_area_dx) ((scan_file_area_count_in_reclaim - (scan_warm_file_area_count + zero_page_file_area_count + scan_file_area_count_reclaim_fail) < fail_reclaim_file_area_dx))
+#define too_much_invalid_file_area(scan_file_area_count_in_reclaim,scan_warm_file_area_count,zero_page_file_area_count,scan_file_area_count_dirty_or_other,scan_file_area_count_age_dx_small,fail_reclaim_file_area_dx) ((scan_file_area_count_in_reclaim - (scan_warm_file_area_count + zero_page_file_area_count + scan_file_area_count_dirty_or_other + scan_file_area_count_age_dx_small) < fail_reclaim_file_area_dx))
 
 struct shrink_param{
 	/*扫描传入的file_area_free链表上的file_area并回收*/
@@ -2965,10 +3081,142 @@ struct shrink_param{
 	/*内存太紧张了，不考虑file_area的access_freq和是否有read属性，强制回收掉*/
 	char force_reclaim_page;
 	char file_area_from_hot_list;
+	unsigned int file_area_free_age_dx;
+	char file_area_from_warm_list;
+	char *file_area_list_name;
+	struct list_head *file_area_up_list;
+	struct list_head *file_area_down_list;
+	unsigned char up_list_num;
+	unsigned char down_list_num;
+	char file_area_from_in_cache_list; 
+	struct list_head *file_area_free_fail_list;/*file_stat->warm等链表上的热file_area，不能回收，但是移动到file_stat->warm链表头，保证下次遍历时从链表尾遍历到新的file_area*/
 };
+
+static inline char scan_too_much_invalid_file_area(struct shrink_param *p_shrink_param,unsigned int scan_file_area_count_in_reclaim,unsigned int scan_file_area_count_real_success)
+{
+	unsigned int fail_reclaim_file_area_dx = 0;
+	switch(scan_file_area_count_in_reclaim){
+		case 128:
+			//直接回收file_stat->warm、warm_middle、warm_middle_hot链表上的file_area，此时内存很紧张了，把阈值放宽
+			if(p_shrink_param->file_area_from_warm_list)
+				fail_reclaim_file_area_dx = 18 << 1;
+			else
+				fail_reclaim_file_area_dx = 18;
+
+			break;
+		case 256:
+			if(p_shrink_param->file_area_from_warm_list)
+				fail_reclaim_file_area_dx = 32 << 1;
+			else
+				fail_reclaim_file_area_dx = 32;
+
+			break;
+		case 512:
+			if(p_shrink_param->file_area_from_warm_list)
+				fail_reclaim_file_area_dx = 109 << 1;
+			else
+				fail_reclaim_file_area_dx = 109;
+
+			break;
+		case 1024:
+			if(p_shrink_param->file_area_from_warm_list)
+				fail_reclaim_file_area_dx = 200 << 1;
+			else
+				fail_reclaim_file_area_dx = 200;
+
+			break;
+		case 2048:
+			if(p_shrink_param->file_area_from_warm_list)
+				fail_reclaim_file_area_dx = 409 << 1;
+			else
+				fail_reclaim_file_area_dx = 409;
+			
+			break;
+		case 4096:
+			if(p_shrink_param->file_area_from_warm_list)
+				fail_reclaim_file_area_dx = 800 << 1;
+			else
+				fail_reclaim_file_area_dx = 800;
+
+			break;
+		default:
+			break;
+	}
+
+	/*scan_file_area_count_in_reclaim - scan_file_area_count_real_success是回收失败的file_area个数，大于fail_reclaim_file_area阈值就return true结束内存回收*/
+	if(scan_file_area_count_in_reclaim - scan_file_area_count_real_success > fail_reclaim_file_area_dx)
+		return true;
+	else
+		return false;
+
+	/*switch(scan_file_area_count_in_reclaim){
+		case 128:
+			//回收warm链表上的file_area，此时内存很紧张了，把阈值放宽
+			if(p_shrink_param->file_area_from_warm_list)
+				fail_reclaim_file_area_dx = 18 << 1;
+			else
+				fail_reclaim_file_area_dx = 18;
+
+			if(too_much_invalid_file_area(scan_file_area_count_in_reclaim,scan_warm_file_area_count,zero_page_file_area_count,scan_file_area_count_dirty_or_other,scan_file_area_count_age_dx_small,fail_reclaim_file_area_dx))
+				goto direct_return;
+
+			break;
+		case 256:
+			if(p_shrink_param->file_area_from_warm_list)
+				fail_reclaim_file_area_dx = 32 << 1;
+			else
+				fail_reclaim_file_area_dx = 32;
+
+			if(too_much_invalid_file_area(scan_file_area_count_in_reclaim,scan_warm_file_area_count,zero_page_file_area_count,scan_file_area_count_dirty_or_other,scan_file_area_count_age_dx_small,fail_reclaim_file_area_dx))
+				goto direct_return;
+
+			break;
+		case 512:
+			if(p_shrink_param->file_area_from_warm_list)
+				fail_reclaim_file_area_dx = 109 << 1;
+			else
+				fail_reclaim_file_area_dx = 109;
+
+			if(too_much_invalid_file_area(scan_file_area_count_in_reclaim,scan_warm_file_area_count,zero_page_file_area_count,scan_file_area_count_dirty_or_other,scan_file_area_count_age_dx_small,fail_reclaim_file_area_dx))
+				goto direct_return;
+
+			break;
+		case 1024:
+			if(p_shrink_param->file_area_from_warm_list)
+				fail_reclaim_file_area_dx = 200 << 1;
+			else
+				fail_reclaim_file_area_dx = 200;
+
+			if(too_much_invalid_file_area(scan_file_area_count_in_reclaim,scan_warm_file_area_count,zero_page_file_area_count,scan_file_area_count_dirty_or_other,scan_file_area_count_age_dx_small,fail_reclaim_file_area_dx))
+				goto direct_return;
+
+			break;
+		case 2048:
+			if(p_shrink_param->file_area_from_warm_list)
+				fail_reclaim_file_area_dx = 409 << 1;
+			else
+				fail_reclaim_file_area_dx = 409;
+
+			if(too_much_invalid_file_area(scan_file_area_count_in_reclaim,scan_warm_file_area_count,zero_page_file_area_count,scan_file_area_count_dirty_or_other,scan_file_area_count_age_dx_small,fail_reclaim_file_area_dx))
+				goto direct_return;
+			break;
+		case 4096:
+			if(p_shrink_param->file_area_from_warm_list)
+				fail_reclaim_file_area_dx = 800 << 1;
+			else
+				fail_reclaim_file_area_dx = 800;
+
+			if(too_much_invalid_file_area(scan_file_area_count_in_reclaim,scan_warm_file_area_count,zero_page_file_area_count,scan_file_area_count_dirty_or_other,scan_file_area_count_age_dx_small,fail_reclaim_file_area_dx))
+				goto direct_return;
+
+			break;
+		default:
+			break;
+	}*/
+}
 //遍历p_file_stat对应文件的file_area_free链表上的file_area结构，找到这些file_area结构对应的page，这些page被判定是冷页，可以回收
 //static unsigned long cold_file_isolate_lru_pages_and_shrink(struct hot_cold_file_global *p_hot_cold_file_global,struct file_stat_base *p_file_stat_base,struct list_head *file_area_free,unsigned int scan_file_area_max_for_memory_reclaim,struct list_head *file_area_real_free,char no_set_in_free_list,struct list_head *file_area_warm_list,struct memory_reclaim_info_for_one_warm_list *memory_reclaim_info_for_one_warm_list)
-static unsigned long cold_file_isolate_lru_pages_and_shrink(struct hot_cold_file_global *p_hot_cold_file_global,struct file_stat_base *p_file_stat_base,struct list_head *file_area_free,struct shrink_param *p_shrink_param)
+static unsigned long cold_file_isolate_lru_pages_and_shrink(struct hot_cold_file_global *p_hot_cold_file_global,struct file_stat_base *p_file_stat_base,struct list_head *file_area_free_list_head,struct shrink_param *p_shrink_param)
 {
 	struct file_area *p_file_area,*tmp_file_area;
 	int i;
@@ -2994,12 +3242,16 @@ static unsigned long cold_file_isolate_lru_pages_and_shrink(struct hot_cold_file
 	char is_cache_file = file_stat_in_cache_file_base(p_file_stat_base);
 	//char is_writeonly_file = file_stat_in_writeonly_base(p_file_stat_base);
 	char is_normal_file = (get_file_stat_type(p_file_stat_base) == FILE_STAT_NORMAL);
-	unsigned int scan_file_area_count_in_reclaim = 0,scan_warm_file_area_count = 0,scan_zero_page_file_area_count_in_reclaim = 0;
-	unsigned int scan_file_area_count_reclaim_fail = 0;
+	unsigned int scan_file_area_count_in_reclaim = 0,scan_file_area_count_real_success = 0;
+	unsigned int scan_file_area_count_dirty_or_other = 0,scan_file_area_count_folio_null_or_shadow = 0,scan_file_area_count_age_dx_small = 0,scan_warm_file_area_count = 0,scan_zero_page_file_area_count_in_reclaim = 0;
 	char file_area_page_reclaim_fail;
 	int free_pages_fail = 0;
-	//int fail_reclaim_file_area_dx = 18;
+	int age_dx;
+	unsigned char access_freq;
+	//int fail_reclaim_file_area_dx;
+	//LIST_HEAD(file_area_free_fail);
 
+	/*global_file_stat预算normal file*/
 	is_normal_file = is_global_file_stat ? 1:is_normal_file;
 	/*使用前必须先对fbatch初始化*/
 	folio_batch_init(&fbatch);
@@ -3041,57 +3293,97 @@ static unsigned long cold_file_isolate_lru_pages_and_shrink(struct hot_cold_file
 
 	/*!!隐藏非常深的地方，这里遍历file_area_free(即)链表上的file_area时，可能该file_area在hot_file_update_file_status()中被访问而移动到了temp链表
 	  这里要用list_for_each_entry_safe()，不能用list_for_each_entry!!!!!!!!!!!!!!!!!!!!!!!!*/
-	list_for_each_entry_safe_reverse(p_file_area,tmp_file_area,file_area_free,file_area_list){
-
-		scan_file_area_count_in_reclaim ++;
+	list_for_each_entry_safe_reverse(p_file_area,tmp_file_area,file_area_free_list_head,file_area_list){
 
 		/*1:如果scan的file_area中，大部分都移动到了file_area_warm_list链表，直接break，否则太浪费cpu且无法有效回收到内存
-		 *2:如果scan的file_area中，大部分都没有page，直接break*/
-		switch(scan_file_area_count_in_reclaim){
-			case 128:
-				//fail_reclaim_file_area_dx = 18;
-				if(too_much_invalid_file_area(scan_file_area_count_in_reclaim,scan_warm_file_area_count,zero_page_file_area_count,scan_file_area_count_reclaim_fail,18))
-					goto direct_return;
+		 *2:如果scan的file_area中，大部分都没有page，直接break
+		  3:如果scan的file_area中，大部分都不是冷file_area，直接break
+                  4:如果scan的file_area中，page都是脏页或writeback，直接break
+                  5:如果scan的file_area中，page都是null或shadow，直接break
+                  6:如果scan的file_area中，被判定为warm，直接break*/
+		if(scan_too_much_invalid_file_area(p_shrink_param,scan_file_area_count_in_reclaim,scan_file_area_count_real_success))
+			goto direct_return;
 
-				break;
-			case 256:
-				//fail_reclaim_file_area_dx = 32;
-				if(too_much_invalid_file_area(scan_file_area_count_in_reclaim,scan_warm_file_area_count,zero_page_file_area_count,scan_file_area_count_reclaim_fail,32))
-					goto direct_return;
-
-				break;
-			case 512:
-				//fail_reclaim_file_area_dx = 109;
-				if(too_much_invalid_file_area(scan_file_area_count_in_reclaim,scan_warm_file_area_count,zero_page_file_area_count,scan_file_area_count_reclaim_fail,106))
-					goto direct_return;
-
-				break;
-			case 1024:
-				//fail_reclaim_file_area_dx = 200;
-				if(too_much_invalid_file_area(scan_file_area_count_in_reclaim,scan_warm_file_area_count,zero_page_file_area_count,scan_file_area_count_reclaim_fail,196))
-					goto direct_return;
-
-				break;
-			case 2048:
-				//fail_reclaim_file_area_dx = 409;
+		scan_file_area_count_in_reclaim ++;
+		access_freq = file_area_access_freq(p_file_area);
 				
-				if(too_much_invalid_file_area(scan_file_area_count_in_reclaim,scan_warm_file_area_count,zero_page_file_area_count,scan_file_area_count_reclaim_fail,403))
-					goto direct_return;
-				break;
-			case 4096:
-				//fail_reclaim_file_area_dx = 800;
-				if(too_much_invalid_file_area(scan_file_area_count_in_reclaim,scan_warm_file_area_count,zero_page_file_area_count,scan_file_area_count_reclaim_fail,800))
-					goto direct_return;
+		
+		/* 由于预读的存在，mmap有很多page预读产生，还没有mmap映射，首次执行get_file_area_age_mmap()被判定为in_cache属性的file_area，于是首先回收掉
+		 * 这些page，但是安卓场景这些page很快又被mmap映射，但是我的代码检测不到，被回收后就发生了很多的refault。于是这些属性的page，在内存回收前
+		 * 必须再执行一次get_file_area_age_mmap()，检测到是mmap page，pte access bit置1，于是清理掉in_cache属性，本次不再回收它*/
+		/*现在修改新的策略了，会直接回收file_stat->warm、warm_hot、warm_middle链表上的file_area，找到冷的就回收。于是mmap文件的file_area在内存回收时都
+		 * 要执行get_file_area_age()重新获取一次file_area的最新page。否则，不重新获取file_area的age，会导致file_area被误判为冷file_area而回收掉*/
+		/*is_normal_file:temp、middle、large 文件和 global_file_stat都成立*/
+		if(!is_cache_file && is_normal_file){
+			if(false == mmap_file_area_is_in_around(p_hot_cold_file_global,p_file_area)){
+				char file_stat_changed = 0;
 
-				break;
-			default:
-				break;
+				/*get_file_area_age_mmap()不受file_area around 机制的影响，必须得亲自遍历page的access bit pte*/
+				//if(file_area_in_cache(p_file_area))
+					get_file_area_age_mmap(p_file_stat_base,p_file_area,p_hot_cold_file_global,&file_stat_changed,FILE_STAT_NORMAL,is_global_file_stat);
+
+				/*file_area被移动到链表了，不能再参与内存回收*/
+				if(file_stat_changed)
+					continue;
+			}
 		}
 
-		/*if(scan_file_area_count_in_reclaim > 128 && 
-				((scan_file_area_count_in_reclaim - scan_warm_file_area_count < fail_reclaim_file_area_dx) || (scan_file_area_count_in_reclaim - zero_page_file_area_count < fail_reclaim_file_area_dx) ||
-				 (scan_file_area_count_in_reclaim - scan_file_area_count_reclaim_fail < fail_reclaim_file_area_dx)))
-			break;*/
+		age_dx = p_hot_cold_file_global->global_age - p_file_area->file_area_age;
+		
+		/* file_area一个page都没有直接返回。是否有必要把这种0个page的filie_area移动到file_stat->free链表，否则太多这种file_area停留在原
+		 * file_stat->warm链表不动，下次内存回收依然会遍历到这些file_area，太浪费性能。这个功能已经实现了，上边已经把这个file_area移动到
+		 * file_stat->free链表了。这种file_area大概率被kswapd回收了，将来refault被访问add_folio()会把file_area移动到file_stat->free链表尾*/
+		if(!file_area_have_page(p_file_area)){
+			zero_page_file_area_count ++;
+			scan_zero_page_file_area_count_in_reclaim ++;
+
+			if(age_dx > 60 && !file_area_in_free_list(p_file_area)){/*长时间没访问的0个page的file_area再移动到file_stat->free链表*/
+				set_file_area_in_free_list(p_file_area);
+				list_move(&p_file_area->file_area_list,p_shrink_param->file_area_real_free);
+			}
+			else{/*否则先移动到file_area_free_fail临时链表，遍历结束再移动到当前遍历的file_stat->warm等链表的链表头。下次从链表遍历的都是新的file_area*/
+				if(p_shrink_param->file_area_from_warm_list)
+					list_move(&p_file_area->file_area_list,p_shrink_param->file_area_free_fail_list);
+			}
+
+			continue;
+		}
+
+
+		if(age_dx < p_shrink_param->file_area_free_age_dx){
+			scan_file_area_count_age_dx_small ++;
+			/*writeonly文件不能不能看age_dx*/
+			if(file_stat_in_writeonly_base(p_file_stat_base))
+				panic("%s file_stat:0x%llx file_area:0x%llx status:0x%x in writeonly\n",__func__,(u64)p_file_stat_base,(u64)p_file_area,p_file_area->file_area_state);
+
+			/*回收失败的file_area先移动到file_area_free_fail临时链表，遍历结束再移动到当前遍历的file_stat->warm等链表的链表头。下次从链表遍历的都是新的file_area*/
+			//list_move(&p_file_area->file_area_list,&file_area_free_fail);
+			if(p_shrink_param->file_area_from_warm_list){
+				/* 1:file_area在file_area_free_age_dx一半时间内访问过，且计数access_freq大于2，是较热file_area，则file_area移动到up list
+				 * 2:file_area的访问时间大于一半的file_area_free_age_dx，且访问计数是1或0，是较冷file_area，则file_area移动到down list
+				 * 3:其他情况的file_area不冷不热，先移动到file_area_free_fail_list临时链表，再移动到原始file_stat->warm等链表的链表头*/
+				if(age_dx < (p_shrink_param->file_area_free_age_dx >> 1)){
+					if(access_freq >= 2){
+						move_up_file_area_to_dst_list(p_file_area,p_shrink_param->file_area_up_list,p_file_stat_base,p_shrink_param->up_list_num,0);
+						continue;
+					}
+				}else{
+					if(access_freq <= 1){
+						move_file_area_to_dst_list(p_file_area,p_shrink_param->file_area_down_list,p_shrink_param->down_list_num,0);
+						continue;
+					}
+				}
+			}
+
+			/* 上边的if分支，是回收file_stat->warm、warm_middle_hot、warm_hot链表上的file_area，遇到需要up/down的file_area。到这里file_area是以下情况
+			 * 1:file_stat->warm、warm_middle_hot、warm_hot链表上不符合up/down条件的file_area
+			 * 2:file_stat->writeonly_or_cold、warm_cold、warm_middle_cold链表上的file_area  
+			 * 3:file_stat->in_cache_list的file_area
+			 * 这些链表的file_area到这里，说明file_area还达不到冷age_dx标准，先移动到file_area_free_fail_list，再移动到原file_stat->writeonly等链表*/
+			list_move(&p_file_area->file_area_list,p_shrink_param->file_area_free_fail_list);
+
+			continue;
+		}
 
 		/*内存极度紧张，强制回收file_area的page*/
 		if(p_shrink_param->force_reclaim_page){
@@ -3106,7 +3398,20 @@ static unsigned long cold_file_isolate_lru_pages_and_shrink(struct hot_cold_file
 		/* 如果file_area近期又被访问了，但只能是in_read属性的file_area。则移动到file_area_warm_list链表，后续再移动回file_stat->warm链表。
 		 * mmap文件的file_area没有in_read属性，但是这种文件的file_area也要判断最近是否访问过*/
 		else if(p_shrink_param->file_area_warm_list && (file_area_in_read(p_file_area) || !is_cache_file)){
-			unsigned int age_dx = p_hot_cold_file_global->global_age - p_file_area->file_area_age;
+			//unsigned int age_dx;
+	
+			/* 由于预读的存在，mmap有很多page预读产生，还没有mmap映射，首次执行get_file_area_age_mmap()被判定为in_cache属性的file_area，于是首先回收掉
+			 * 这些page，但是安卓场景这些page很快又被mmap映射，但是我的代码检测不到，被回收后就发生了很多的refault。于是这些属性的page，在内存回收前
+			 * 必须再执行一次get_file_area_age_mmap()，检测到是mmap page，pte access bit置1，于是清理掉in_cache属性，本次不再回收它*/
+			/*is_normal_file:temp、middle、large 文件和 global_file_stat都成立*/
+			/*if(!is_cache_file && file_area_in_cache(p_file_area) && is_normal_file){ 获取mmap文件的file_area的age代码放到上边了
+				char file_stat_changed = 0;
+				get_file_area_age_mmap(p_file_stat_base,p_file_area,p_hot_cold_file_global,&file_stat_changed,FILE_STAT_NORMAL,is_global_file_stat);
+				if(file_stat_changed)
+					continue;
+			}*/
+
+			//age_dx = p_hot_cold_file_global->global_age - p_file_area->file_area_age;
 			if(/*file_area_access_freq(p_file_area) && */age_dx < 60){
 				/* 如果memory_still_memrgency_after_reclaim很大，说明内存回收后依然内存紧张，持续了很多次，此时忽略file_area的access_count，
 				 * 不再把file_area移动到file_area_warm_list。但如果file_area的access_count大于2，说明访问频繁，也要移动到file_area_warm_list链表
@@ -3114,7 +3419,7 @@ static unsigned long cold_file_isolate_lru_pages_and_shrink(struct hot_cold_file
 				/*if(age_dx < p_hot_cold_file_global->file_stat_file_area_free_age_dx || file_area_access_freq(p_file_area) >= 2 || 
 						(p_hot_cold_file_global->memory_still_memrgency_after_reclaim > 2 && file_area_access_freq(p_file_area))){*/
 				if(p_hot_cold_file_global->memory_still_memrgency_after_reclaim < 2 && 
-						(age_dx < p_hot_cold_file_global->file_stat_file_area_free_age_dx || file_area_access_freq(p_file_area) >= 2)){
+						(age_dx < p_hot_cold_file_global->file_stat_file_area_free_age_dx || access_freq >= 2)){
 					/*这些热file_area移动回file_stat->warm链表，要把访问计数清0，从0开始计数*/
 					file_area_access_count_clear(p_file_area);
 					list_num_update(p_file_area,POS_WARM);
@@ -3210,15 +3515,25 @@ static unsigned long cold_file_isolate_lru_pages_and_shrink(struct hot_cold_file
 		}
 #endif*/
 
+#if 0 //放到设置file_area的in_free状态前边，因为移动file_area到file_area_free_fail_list链表，不能设置in_free状态
 		/* file_area一个page都没有直接返回。是否有必要把这种0个page的filie_area移动到file_stat->free链表，否则太多这种file_area停留在原
 		 * file_stat->warm链表不动，下次内存回收依然会遍历到这些file_area，太浪费性能。这个功能已经实现了，上边已经把这个file_area移动到
 		 * file_stat->free链表了。这种file_area大概率被kswapd回收了，将来refault被访问add_folio()会把file_area移动到file_stat->free链表尾*/
 		if(!file_area_have_page(p_file_area)){
 			zero_page_file_area_count ++;
 			scan_zero_page_file_area_count_in_reclaim ++;
+
+			if(age_dx > 60)/*长时间没访问的0个page的file_area再移动到file_stat->free链表*/
+				list_move(&p_file_area->file_area_list,p_shrink_param->file_area_real_free);
+			else{/*否则先移动到file_area_free_fail临时链表，遍历结束再移动到当前遍历的file_stat->warm等链表的链表头。下次从链表遍历的都是新的file_area*/
+				if(p_shrink_param->file_area_from_warm_list)
+					list_move(&p_file_area->file_area_list,p_shrink_param->file_area_free_fail_list);
+			}
+
 			continue;
 		}
-
+#endif
+		
 		if(file_area_in_read(p_file_area))
 			p_hot_cold_file_global->read_file_area_count_in_reclaim ++;
 
@@ -3253,8 +3568,8 @@ static unsigned long cold_file_isolate_lru_pages_and_shrink(struct hot_cold_file
 		mmap_page_count = 0;
 
 		if(file_area_page_reclaim_fail){
-			scan_file_area_count_reclaim_fail ++;
-		    file_area_page_reclaim_fail = 0;
+			scan_file_area_count_dirty_or_other ++;
+			file_area_page_reclaim_fail = 0;
 		}
 		//得到file_area对应的page
 		for(i = 0;i < PAGE_COUNT_IN_AREA;i ++){
@@ -3269,9 +3584,39 @@ static unsigned long cold_file_isolate_lru_pages_and_shrink(struct hot_cold_file
 					print_once = 0;
 					printk(KERN_ERR"%s file_area:0x%llx status:0x%x folio_is_file_area_index!!!!!!!!!!!!!!!!!!!!!\n",__func__,(u64)p_file_area,p_file_area->file_area_state);
 				}
+                                scan_file_area_count_folio_null_or_shadow ++;
+
 
 				continue;
 			}
+
+                        /* 如果有workset标记，说明被mglru探测到了pte access bit置1后并清0，被移动到了young gen链表，此时就不能回收该page了。但是不能continue，剩下的page还要继续回收!
+		        * 是否有必要把file_area移动到file_stat->warm链表？还是停留在file_stat->free链表?如果停留在file_stat->free，后续扫描到该file_area就会误判为refault file_area。*/
+                        /*现在修改方案了，把两个内存回收算法的热共享folio状态，由folio_test_workingset改为folio_test_referenced*/
+			//if(0 == is_cache_file && folio_test_workingset(folio)){
+			if(0 == is_cache_file && folio_test_referenced(folio)){
+                                async_thread_check_mglru_folio_workingset ++;
+				/*如果长时间没访问，依然回收这个folio，时间暂定为10分钟*/
+				//if(p_hot_cold_file_global->global_age - p_file_area->file_area_age < 60)
+				if(age_dx < 60){
+			                /*回收失败的file_area先移动到file_area_free_fail临时链表，遍历结束再移动到当前遍历的file_stat->warm等链表的链表头。下次从链表遍历的都是新的file_area
+                                          不行，这里的不能移动file_area，因为这是file_area的一个page不能回收，其他的page还能参与回收。如果所有的page都是热的才能再移动，但是很难判断出来
+                                           目前就有一个严重的问题，file_area的page全都有referenced标记，就会一直停留在原链表，一直遍历到，浪费cpu!!!!!!!!!!!!!!!!!!*/
+			                //list_move(&p_file_area->file_area_list,&file_area_free_fail);
+					continue;
+                                }
+				else{
+					/*if(file_area_in_free_list(p_file_area)){
+					  clear_file_area_in_free_list(p_file_area);
+					  file_area_access_count_clear(p_file_area);
+					  list_num_update(p_file_area,POS_WARM);
+					  list_move(&p_file_area->file_area_list,p_shrink_param->file_area_warm_list);
+					  }*/
+					//folio_clear_workingset(folio);
+					folio_clear_referenced(folio);
+				}
+			}
+
 			/* 这里有个bug1，如果到这里，该page正好被kswapd进程回收掉了，于是把page在file_area_state的page bit位清0了，
 			 * 此时is_file_area_page_bit_set(p_file_area,i)就是0了就会触发panic。于是要把
 			 * is_file_area_page_bit_set(p_file_area,i)的判断放到下边的if(unlikely(folio->mapping != mapping)后，
@@ -3305,7 +3650,6 @@ static unsigned long cold_file_isolate_lru_pages_and_shrink(struct hot_cold_file
 			 * 8：执行mapping_evict_folio()->remove_mapping(mapping, folio)，把page从xrray tree剔除
 			 * 9：folio_unlock解锁
 			 * */
-
 
             /*1：page引用计数加1，如果page引用计数原本是0则if成立，说明page已经被其他进程释放了*/
             if (!folio_try_get_rcu(folio)){
@@ -3364,7 +3708,7 @@ static unsigned long cold_file_isolate_lru_pages_and_shrink(struct hot_cold_file
 
 				if((0 == file_area_page_reclaim_fail)){
 					file_area_page_reclaim_fail = 1;
-					if(warm_list_printk)
+					if(file_stat_in_test_base(p_file_stat_base))
 						printk("%s file_stat:0x%llx file_area:0x%llx status:0x%x page:0x%llx flags:0x%lx mapping:0x%llx page dirty or writeback or unevictable\n",__func__,(u64)p_file_stat_base,(u64)p_file_area,p_file_area->file_area_state,(u64)folio,folio->flags,(u64)mapping);
 				}
 
@@ -3470,6 +3814,7 @@ static unsigned long cold_file_isolate_lru_pages_and_shrink(struct hot_cold_file
 			}
 		}
 
+		scan_file_area_count_real_success ++;
 		if(p_shrink_param->file_area_real_free){
 			/*如果cache文件有read/writeonly 属性的file_area，则writeonly属性的file_area不算到scan_file_area_count里，目的是遇到wrtiteonly的file_area就回收，加快内存回收效率*/
 			if(!is_cache_file || file_area_in_read(p_file_area))
@@ -3529,9 +3874,9 @@ direct_return:
 		p_shrink_param->memory_reclaim_info_for_one_warm_list->scan_zero_page_file_area_count_in_reclaim = scan_zero_page_file_area_count_in_reclaim;
 		p_shrink_param->memory_reclaim_info_for_one_warm_list->scan_warm_file_area_count = scan_warm_file_area_count;
 
-		p_hot_cold_file_global->memory_reclaim_info.scan_file_area_count_reclaim_fail = scan_file_area_count_reclaim_fail;
+		p_hot_cold_file_global->memory_reclaim_info.scan_file_area_count_dirty_or_other = scan_file_area_count_dirty_or_other;
 		p_shrink_param->memory_reclaim_info_for_one_warm_list->reclaim_pages_count = free_pages;
-		p_shrink_param->memory_reclaim_info_for_one_warm_list->scan_file_area_count_reclaim_fail = scan_file_area_count_reclaim_fail;
+		p_shrink_param->memory_reclaim_info_for_one_warm_list->scan_file_area_count_dirty_or_other = scan_file_area_count_dirty_or_other;
 	}
 
 	p_hot_cold_file_global->hot_cold_file_shrink_counter.free_pages_count += free_pages;
@@ -3545,6 +3890,11 @@ direct_return:
 		else
 			p_hot_cold_file_global->global_mmap_file_stat.nr_pages -=  free_pages_fail;
 	}
+
+	if(is_normal_file)
+		printk("%s %s is_global_file_stat:%d is_cache_file:%d file_stat:0x%llx status:0x%x scan_file_area_count_in_reclaim:%d scan_file_area_count_real_success:%d scan_file_area_count_dirty_or_other:%d scan_file_area_count_folio_null_or_shadow:%d scan_file_area_count_age_dx_small:%d scan_warm_file_area_count:%d scan_zero_page_file_area_count_in_reclaim:%d scan_file_area_count:%d scan_file_area_max_for_memory_reclaim:%d free_pages:%d\n",__func__,p_shrink_param->file_area_list_name,is_global_file_stat,is_cache_file,(u64)p_file_stat_base,p_file_stat_base->file_stat_status,scan_file_area_count_in_reclaim ,scan_file_area_count_real_success,scan_file_area_count_dirty_or_other,scan_file_area_count_folio_null_or_shadow ,scan_file_area_count_age_dx_small,scan_warm_file_area_count,scan_zero_page_file_area_count_in_reclaim,scan_file_area_count,p_shrink_param->scan_file_area_max_for_memory_reclaim,free_pages);
+
+
 	return scan_file_area_count_in_reclaim;
 }
 inline static void move_file_stat_to_global_delete_list(struct hot_cold_file_global *p_hot_cold_file_global,struct file_stat_base *p_file_stat_base,unsigned char file_type,char is_cache_file)
@@ -5508,6 +5858,9 @@ next_file_area:
 //static inline void current_scan_file_stat_info(struct current_scan_file_stat_info *p_current_scan_file_stat_info,struct file_stat *p_file_stat)
 inline static void update_current_scan_file_stat_info_for_list_head_and_num(struct current_scan_file_stat_info *p_current_scan_file_stat_info,struct file_stat *p_file_stat)
 {
+	if(POS_MAX + 1 == p_file_stat->traverse_warm_list_num)
+		p_file_stat->traverse_warm_list_num = POS_WARM;
+
 	switch(p_file_stat->traverse_warm_list_num){
 		case POS_WARM_HOT:
 			p_current_scan_file_stat_info->p_traverse_file_area_list_head = &p_file_stat->file_area_warm_hot;
@@ -5543,6 +5896,9 @@ inline static void update_current_scan_file_stat_info_for_list_head_and_num(stru
 }
 inline static void global_file_stat_current_scan_file_stat_info(struct current_scan_file_stat_info *p_current_scan_file_stat_info,struct global_file_stat *p_global_file_stat)
 {
+	if(POS_MAX + 1 == p_global_file_stat->file_stat.traverse_warm_list_num)
+		p_global_file_stat->file_stat.traverse_warm_list_num = POS_WARM;
+
 	switch(p_global_file_stat->file_stat.traverse_warm_list_num){
 		case POS_WARM_HOT:
 			p_current_scan_file_stat_info->p_traverse_file_area_list_head = &p_global_file_stat->file_stat.file_area_warm_hot;
@@ -5877,6 +6233,28 @@ inline static void check_multi_level_warm_list_file_area_valid(struct hot_cold_f
 		panic("p_file_stat:0x%llx file_stat_status:0x%x file_area:0x%llx status:0x%x mapping:0x%llx 0x%llx\n",(u64)p_file_stat,p_file_stat->file_stat_base.file_stat_status,(u64)p_file_area,p_file_area->file_area_state,(u64)p_file_area->mapping,(u64)p_file_stat->file_stat_base.mapping);
 	}
 }
+inline static void move_file_area_to_dst_list(struct file_area *p_file_area,struct list_head *file_area_list_head,unsigned char list_num,unsigned char new_access_count)
+{
+	/*跨链表移动必须对file_area_access_freq清0，否则导致在新的链表也被判定位热file_area*/
+	//file_area_access_freq_clear(p_file_area);
+	file_area_access_freq_set(p_file_area,new_access_count);
+	list_num_update(p_file_area,list_num);
+	list_move(&p_file_area->file_area_list,file_area_list_head);
+}
+inline static void move_up_file_area_to_dst_list(struct file_area *p_file_area,struct list_head *file_area_list_up_head,struct file_stat_base *p_file_stat_base,unsigned char list_num,unsigned char new_access_count)
+{
+	struct file_stat *p_file_stat = container_of(p_file_stat_base,struct file_stat,file_stat_base);
+
+	/*如果向上移动的warm_list是file_area_hot链表，则要设置file_area的in_hot标记，否则list_num_update*/
+	if(file_area_list_up_head == &p_file_stat->file_area_hot){
+		file_area_access_freq_clear(p_file_area);
+		set_file_area_in_hot_list(p_file_area);
+		p_file_stat->file_area_hot_count ++;
+		list_move(&p_file_area->file_area_list,&p_file_stat->file_area_hot);
+	}else{	
+		move_file_area_to_dst_list(p_file_area,file_area_list_up_head,list_num,new_access_count);
+	}
+}
 inline static void access_freq_solve_for_writeonly_or_cold_file_area(struct current_scan_file_stat_info *p_current_scan_file_stat_info,struct file_stat_base *p_file_stat_base,struct file_area *p_file_area)
 {
 
@@ -5884,9 +6262,10 @@ inline static void access_freq_solve_for_writeonly_or_cold_file_area(struct curr
 		printk("2:%s file_stat:0x%llx file_area:0x%llx state:0x%x >>> writeonly\n",__func__,(u64)p_file_stat_base,(u64)p_file_area,p_file_area->file_area_state);
 	
 	/*跨链表移动必须对file_area_access_freq清0，否则导致在新的链表也被判定位热file_area*/
-	file_area_access_freq_clear(p_file_area);
+	/*file_area_access_freq_clear(p_file_area);
 	list_num_update(p_file_area,POS_WIITEONLY_OR_COLD);
-	list_move(&p_file_area->file_area_list,&p_current_scan_file_stat_info->p_traverse_file_stat->file_area_writeonly_or_cold);
+	list_move(&p_file_area->file_area_list,&p_current_scan_file_stat_info->p_traverse_file_stat->file_area_writeonly_or_cold);*/
+	move_file_area_to_dst_list(p_file_area,&p_current_scan_file_stat_info->p_traverse_file_stat->file_area_writeonly_or_cold,POS_WIITEONLY_OR_COLD,0);
 }
 inline static void access_freq_solve_for_down_file_area(struct current_scan_file_stat_info *p_current_scan_file_stat_info,struct file_stat_base *p_file_stat_base,struct file_area *p_file_area)
 {
@@ -5894,10 +6273,10 @@ inline static void access_freq_solve_for_down_file_area(struct current_scan_file
 		printk("3:%s file_stat:0x%llx file_area:0x%llx state:0x%x >>> down_list_num:%d\n",__func__,(u64)p_file_stat_base,(u64)p_file_area,p_file_area->file_area_state,p_current_scan_file_stat_info->down_list_num);
 
 	/*跨链表移动必须对file_area_access_freq清0，否则导致在新的链表也被判定位热file_area*/
-	file_area_access_freq_clear(p_file_area);
+	/*file_area_access_freq_clear(p_file_area);
 	list_num_update(p_file_area,p_current_scan_file_stat_info->down_list_num);
-	list_move(&p_file_area->file_area_list,p_current_scan_file_stat_info->p_down_file_area_list_head);
-
+	list_move(&p_file_area->file_area_list,p_current_scan_file_stat_info->p_down_file_area_list_head);*/
+	move_file_area_to_dst_list(p_file_area,p_current_scan_file_stat_info->p_down_file_area_list_head,p_current_scan_file_stat_info->down_list_num,0);
 }
 inline static void access_freq_solve_for_tmp_file_area(struct current_scan_file_stat_info *p_current_scan_file_stat_info,struct file_stat_base *p_file_stat_base,struct file_area *p_file_area)
 {
@@ -5913,23 +6292,25 @@ inline static void access_freq_solve_for_up_file_area(struct current_scan_file_s
 {
 	if(file_stat_in_test_base(p_file_stat_base) || is_global_file_stat_file_in_debug(p_file_area->mapping))
 		printk("6:%s file_stat:0x%llx file_area:0x%llx state:0x%x >>> up_list_num:%d\n",__func__,(u64)p_file_stat_base,(u64)p_file_area,p_file_area->file_area_state,p_current_scan_file_stat_info->up_list_num);
-
+#if 0
 	/*跨链表移动必须对file_area_access_freq清0，否则导致在新的链表也被判定位热file_area*/
 	//file_area_access_freq_clear(p_file_area);
-	file_area_access_freq_set(p_file_area,file_area_new_access_count);
+
 	/*如果向上移动的warm_list是file_area_hot链表，则要设置file_area的in_hot标记，否则list_num_update*/
 	if(p_current_scan_file_stat_info->p_up_file_area_list_head == &p_current_scan_file_stat_info->p_traverse_file_stat->file_area_hot){
 		struct file_stat *p_file_stat = container_of(p_file_stat_base,struct file_stat,file_stat_base);
 
 		//if(file_area_in_temp_list(p_file_area))
 		//	clear_file_area_in_temp_list(p_file_area);
+		file_area_access_freq_clear(p_file_area);
 		set_file_area_in_hot_list(p_file_area);
 		p_file_stat->file_area_hot_count ++;
-	}else	
-		list_num_update(p_file_area,p_current_scan_file_stat_info->up_list_num);
+	}else
+		  list_num_update(p_file_area,p_current_scan_file_stat_info->up_list_num);
 
 	list_move(&p_file_area->file_area_list,p_current_scan_file_stat_info->p_up_file_area_list_head);
-
+#endif
+	move_up_file_area_to_dst_list(p_file_area,p_current_scan_file_stat_info->p_up_file_area_list_head,p_file_stat_base,p_current_scan_file_stat_info->up_list_num,file_area_new_access_count);
 }
 inline static void access_freq_solve_for_hot_file_area(struct hot_cold_file_global *p_hot_cold_file_global,struct current_scan_file_stat_info *p_current_scan_file_stat_info,struct file_stat *p_file_stat,struct file_area *p_file_area,char is_global_file_stat)
 {
@@ -6083,7 +6464,7 @@ static unsigned int traverse_file_stat_multi_level_warm_list(struct hot_cold_fil
 
 		/*如果file_area没有page，再把file_area移动到zero_page_file_area_list链表。ctags时有大量的这种文件，0个page的file_area。最新限制一段时间没访问的再移动*/
 		/*如果是temp、middle、large文件的0个page的file_area呢，是否也有必要把file_area移动到file_stat->free链表！这个有必要!!!!!!!!!!!*/
-		if(is_global_file_stat && !file_area_have_page(p_file_area) && age_dx > 180){
+		if(is_global_file_stat && !file_area_have_page(p_file_area) && age_dx > 60){
 			/*向global_file_stat的链表移动file_area，需要加个file_stat_in_global_base检测，否则会造成内存越界*/
 			if(!file_stat_in_global_base(&p_file_stat->file_stat_base))
 				panic("%s file_stat:0x%llx  file_area:0x%llx status:0x%x not in global\n",__func__,(u64)p_file_stat,(u64)p_file_area,p_file_area->file_area_state);
@@ -6108,7 +6489,8 @@ static unsigned int traverse_file_stat_multi_level_warm_list(struct hot_cold_fil
 		/*现在发现mysql测试时，有很多refult page竟然是这里直接把file_area移动到writeonly链表导致的。于是要做限制，如果
 		 *是writeonly文件，则直接把file_area移动到writeonly链表，但是非writeonly文件，如果file_area没有in_read标记，这些
 		 *file_area可能只是分配了但是没有读写，导致access_freq是0*/
-		if(POS_WIITEONLY_OR_COLD != list_num_for_file_area){
+		/*原数据inode的file_area都是只写属性的，不能直接移动到file_stat->writeonly链表，而是要按照只读的file_area规则up/down*/
+		if(POS_WIITEONLY_OR_COLD != list_num_for_file_area && !file_stat_in_metadata_file_base(p_file_stat_base)){
 			if(file_stat_in_writeonly_base(p_file_stat_base) || (is_cache_file && !read_file_area /*&& access_freq > 0*/)){
 								
 				if(file_stat_in_test_base(p_file_stat_base) || is_global_file_stat_file_in_debug(p_file_area->mapping))
@@ -6123,13 +6505,18 @@ static unsigned int traverse_file_stat_multi_level_warm_list(struct hot_cold_fil
 				goto get_next_file_area;
 			}
 		}else{
+			/*上边if分支if(POS_WIITEONLY_OR_COLD != list_num_for_file_area)限定了，遍历的不是file_stat->writeonly_or_cold链表的file_area。因此到这里，
+			 * 一定遍历的是file_stat->writeonly_or_cold链表的file_area。这个链表的file_area，只写属性的file_area不需要因为access_freq大而移动到更热的链表*/
+
 			/*如果是writeonly的file_area要单独处理。如果是writeonly的file_area，直接跳过，永远停留在writeonly链表。
 			  如果是read属性的file_area，就要根据access_freq决定把file_area移动到上一层的链表了*/
 			/*测试表明，f2fs的元数据inode的pagecache只会find_get_page形式访问page，它的file_area永远没有in_read标记，这种file_stat的只写file_area要特殊处理*/
 
 			/*该file_stat不能是个原数据inode，比如f2fs的inode编号是1、2的inode，该文件的file_area的访问只有find_get_page访问，不是read_batch，
-			 *故这些file_area都是只写的，但是回收这些file_area很容易refault*/
-			if(!read_file_area && !file_stat_in_metadata_file_base(p_file_stat_base))
+			 *故这些file_area都是只写的，但是回收这些file_area很容易refault。但是mmap文件的file_area都是只写属性呀，因为不走read_batch。于是
+			 *干脆把限制条件改为file_stat_in_writeonly_base了，只有只写文件的只写file_area才不再扫描了。其他文件的只写file_area都执行下边down/up的代码*/
+			//if(!read_file_area && !file_stat_in_metadata_file_base(p_file_stat_base))
+			if(!read_file_area && file_stat_in_writeonly_base(p_file_stat_base))
 				goto get_next_file_area;
 		}
 
@@ -6138,6 +6525,16 @@ static unsigned int traverse_file_stat_multi_level_warm_list(struct hot_cold_fil
 			/*访问计数是0，长时间没访问，或者memory_still_memrgency_after_reclaim 很大但访问计数只有1的，都降低到下一级warm链表*/
 			if(0 == access_freq || age_dx > p_mult_warm_list_age_dx->file_area_cold_level || 
 					((p_hot_cold_file_global->memory_still_memrgency_after_reclaim > 1)  && (1 == access_freq))){
+
+				/* mmap文件的mmap page，必须得过了10个周期才能老化。因为测试表明，安卓有大量mmap文件的fault around的page，
+				 * 因为预读机制，随着真正访问而缺页异常mmap page，建立pte映射的过程，顺带着把fault around的page也建立
+				 * 了pte映射，但是没有把pte access bit置1。这些page很容易被老化而回收，接着又被访问而refault，因此设置一个老化时间差*/
+				 /* 必须去掉if(!file_area_in_cache(p_file_area))，由于预读的存在，mmap有很多page预读产生，还没有mmap映射，首次执行
+				  * get_file_area_age_mmap()被判定为in_cache属性的file_area，这种page的file_area的age就不会增加，这里是给这种page
+				  * 一个周期age保护，age dx大于MMAP_PAGE_PROTECT_AGE_DX才能老化这种page的file_area*/
+				if(!is_cache_file && age_dx < p_hot_cold_file_global->mmap_page_old_age_dx /*&& !file_area_in_cache(p_file_area)*/)
+					goto get_next_file_area;
+
 				/*10个周期反问过的降级到下一级warm链表，否则直接降级到writeonly链表*/
 				if(age_dx > 10){
 					access_freq_solve_for_writeonly_or_cold_file_area(p_current_scan_file_stat_info,p_file_stat_base,p_file_area);
@@ -6216,6 +6613,16 @@ static unsigned int traverse_file_stat_multi_level_warm_list(struct hot_cold_fil
 
 				  list_num_update(p_file_area,p_current_scan_file_stat_info->down_list_num);
 				  list_move(&p_file_area->file_area_list,p_current_scan_file_stat_info->p_down_file_area_list_head);*/
+
+				/* mmap文件的mmap page，必须得过了10个周期才能老化。因为测试表明，安卓有大量mmap文件的fault around的page，
+				 * 因为预读机制，随着真正访问而缺页异常mmap page，建立pte映射的过程，顺带着把fault around的page也建立
+				 * 了pte映射，但是没有把pte access bit置1。这些page很容易被老化而回收，接着又被访问而refault，因此设置一个老化时间差*/
+				 /* 必须去掉if(!file_area_in_cache(p_file_area))，由于预读的存在，mmap有很多page预读产生，还没有mmap映射，首次执行
+				  * get_file_area_age_mmap()被判定为in_cache属性的file_area，这种page的file_area的age就不会增加，这里是给这种page
+				  * 一个周期age保护，age dx大于MMAP_PAGE_PROTECT_AGE_DX才能老化这种page的file_area*/
+				if(!is_cache_file && age_dx < p_hot_cold_file_global->mmap_page_old_age_dx /*&& !file_area_in_cache(p_file_area)*/)
+					goto get_next_file_area;
+
 				access_freq_solve_for_down_file_area(p_current_scan_file_stat_info,p_file_stat_base,p_file_area);
 				p_hot_cold_file_global->memory_reclaim_info.warm_list_file_area_down_count ++;
 				if(is_cache_file)
@@ -7051,6 +7458,14 @@ struct direct_recliam_param{
 	char force_reclaim_page;
 	char file_area_from_hot_list;
 	char no_set_in_free_list;
+        unsigned int file_area_free_age_dx;
+	char file_area_from_warm_list;
+	struct list_head *file_area_free_fail_list;/*file_stat->warm等链表上的热file_area，不能回收，但是移动到file_stat->warm链表头，保证下次遍历时从链表尾遍历到新的file_area*/
+	struct list_head *file_area_up_list;
+	struct list_head *file_area_down_list;
+	unsigned char up_list_num;
+	unsigned char down_list_num;
+	char file_area_from_in_cache_list;
 };
 static inline unsigned int  direct_recliam_file_area_for_one_list(struct direct_recliam_param *pd,struct memory_reclaim_info_for_one_warm_list *p_memory_reclaim_info_for_one_warm_list,struct list_head *ori_free_page_list_head,unsigned int scan_file_area_max_for_memory_reclaim,char *file_area_list_name)
 {
@@ -7086,6 +7501,7 @@ static inline unsigned int  direct_recliam_file_area_for_one_list(struct direct_
 		//p_current_scan_file_stat_info->p_down_file_area_list_head = NULL;
 	}*/
 
+	memset(&shrink_param,0,sizeof(struct shrink_param));
 	if(pd->p_current_scan_file_stat_info->p_traverse_file_area_list_head == ori_free_page_list_head)
 		pd->p_current_scan_file_stat_info->p_traverse_first_file_area = NULL;
 
@@ -7097,6 +7513,15 @@ static inline unsigned int  direct_recliam_file_area_for_one_list(struct direct_
 	shrink_param.memory_reclaim_info_for_one_warm_list = p_memory_reclaim_info_for_one_warm_list;
 	shrink_param.force_reclaim_page = pd->force_reclaim_page;
 	shrink_param.file_area_from_hot_list = pd->file_area_from_hot_list;
+	shrink_param.file_area_free_age_dx = pd->file_area_free_age_dx;
+	shrink_param.file_area_from_warm_list = pd->file_area_from_warm_list;
+	shrink_param.file_area_list_name = file_area_list_name;
+	shrink_param.file_area_up_list = pd->file_area_up_list;
+	shrink_param.file_area_down_list = pd->file_area_down_list;
+	shrink_param.up_list_num = pd->up_list_num;
+	shrink_param.down_list_num = pd->down_list_num;
+	shrink_param.file_area_from_in_cache_list = pd->file_area_from_in_cache_list;
+	shrink_param.file_area_free_fail_list = pd->file_area_free_fail_list;
 
 	scan_file_area_count = cold_file_isolate_lru_pages_and_shrink(pd->p_hot_cold_file_global,pd->p_file_stat_base,ori_free_page_list_head,&shrink_param);
 
@@ -7116,12 +7541,18 @@ static unsigned int direct_recliam_file_area_for_global_file_stat(struct hot_col
 	unsigned int scan_file_area_count = 0;
 	LIST_HEAD(file_area_real_free);
 	LIST_HEAD(file_area_warm_list);
+	LIST_HEAD(file_area_free_fail_list);
+
+	LIST_HEAD(file_area_warm_middle_hot_list);
+	LIST_HEAD(file_area_warm_hot_list);
+	LIST_HEAD(file_area_warm_middle_list);
 	//struct file_stat *p_file_stat;
 	struct file_stat_base *p_file_stat_base = &p_global_file_stat->file_stat.file_stat_base;
 	struct file_stat *p_file_stat = &p_global_file_stat->file_stat;
 	//struct shrink_param shrink_param;
 	char is_cache_file = file_stat_in_cache_file_base(p_file_stat_base);
-	char retry_count;
+	//char retry_count;
+	int i;
 
 	struct direct_recliam_param direct_recliam_param;
 
@@ -7131,6 +7562,7 @@ static unsigned int direct_recliam_file_area_for_global_file_stat(struct hot_col
 		return 0;
 	}
 	
+	memset(&direct_recliam_param,0,sizeof(struct direct_recliam_param));
 	direct_recliam_param.p_hot_cold_file_global = p_hot_cold_file_global;
 	direct_recliam_param.p_file_stat_base = p_file_stat_base;
 	direct_recliam_param.p_current_scan_file_stat_info = p_current_scan_file_stat_info;
@@ -7142,6 +7574,14 @@ static unsigned int direct_recliam_file_area_for_global_file_stat(struct hot_col
 	/* global_file_stat的file_stat->hot、mapcount、refault链表是分开的，file_area_from_hot_list必须始终是0。不对，也要置1的，
 	 * 因为要清理掉该file_area的in_hot、in_mapcount、in_refault属性*/
 	direct_recliam_param.file_area_from_hot_list = 0;
+	direct_recliam_param.file_area_free_age_dx = 0;
+	direct_recliam_param.file_area_from_warm_list = 0;
+	direct_recliam_param.file_area_up_list = NULL;
+	direct_recliam_param.file_area_down_list = NULL;
+	direct_recliam_param.up_list_num = -1;
+	direct_recliam_param.down_list_num = -1;
+	direct_recliam_param.file_area_from_in_cache_list = 0;
+	direct_recliam_param.file_area_free_fail_list = &file_area_free_fail_list;
 
 
 	/*每次内存回收前先对free_pages_count清0*/
@@ -7150,66 +7590,159 @@ static unsigned int direct_recliam_file_area_for_global_file_stat(struct hot_col
 
 	/*回收的page而扫描的file_area数由reclaim_target_pages决定，一个file_area对应4个page*/
 	scan_file_area_max_for_memory_reclaim = (p_hot_cold_file_global->max_zone_high_wmark_tiny - zone_page_state(p_hot_cold_file_global->zone[MAX_PAGES_ZONE], NR_FREE_PAGES)) >> 2;
-	retry_count = 0;
+	//if(!IS_MEMORY_ENOUGH(p_hot_cold_file_global) && p_hot_cold_file_global->memory_still_memrgency_after_reclaim >= 1)
+	//	scan_file_area_max_for_memory_reclaim = -1;
 
-reclaim_writeonly_list:
-	if(!list_empty(&p_file_stat->file_area_writeonly_or_cold)){
-		scan_file_area_count += direct_recliam_file_area_for_one_list(&direct_recliam_param,&p_hot_cold_file_global->memory_reclaim_info.memory_reclaim_info_writeonly_list,&p_file_stat->file_area_writeonly_or_cold,scan_file_area_max_for_memory_reclaim,NULL);
+	for(i = 0;i < 3;i ++){
+		if(!list_empty(&p_file_stat->file_area_writeonly_or_cold)){
+			scan_file_area_count += direct_recliam_file_area_for_one_list(&direct_recliam_param,&p_hot_cold_file_global->memory_reclaim_info.memory_reclaim_info_writeonly_list,&p_file_stat->file_area_writeonly_or_cold,scan_file_area_max_for_memory_reclaim,"writeonly_or_cold_list");
 
-		/*内存回收内存充足了，结束内存回收*/
-		if(!is_original_max_zone_tiny(p_hot_cold_file_global)){
-			msleep(10);
-			if(!is_original_max_zone_tiny(p_hot_cold_file_global))
+			/*内存回收内存充足了，结束内存回收*/
+			if(!is_original_max_zone_tiny(p_hot_cold_file_global)){
 				goto reclaim_done;
-
-			if(retry_count ++ < 3){
-				goto reclaim_writeonly_list;
 			}
-		}
-	}
+		}else
+			break;
 
-	retry_count = 0;
+	}
+	/*回收遇到的热file_area而失败的移动回原链表头，保证下次从链表尾回遍历到的file_area是新的file_area*/
+	list_splice_init(&file_area_free_fail_list,&p_file_stat->file_area_writeonly_or_cold);
+
 	if(p_hot_cold_file_global->memory_still_memrgency_after_reclaim >= 1){
-reclaim_warm_cold_list:
-		if(!list_empty(&p_file_stat->file_area_warm_cold)){
-			/*回收的page而扫描的file_area数由reclaim_target_pages决定，一个file_area对应4个page*/
-			scan_file_area_max_for_memory_reclaim = (p_hot_cold_file_global->max_zone_high_wmark_tiny - zone_page_state(p_hot_cold_file_global->zone[MAX_PAGES_ZONE], NR_FREE_PAGES)) >> 2;
+		for(i = 0;i < 3;i ++){
+			if(!list_empty(&p_file_stat->file_area_warm_cold)){
+				/*回收的page而扫描的file_area数由reclaim_target_pages决定，一个file_area对应4个page*/
+				scan_file_area_max_for_memory_reclaim = (p_hot_cold_file_global->max_zone_high_wmark_tiny - zone_page_state(p_hot_cold_file_global->zone[MAX_PAGES_ZONE], NR_FREE_PAGES)) >> 2;
+				scan_file_area_count += direct_recliam_file_area_for_one_list(&direct_recliam_param,&p_hot_cold_file_global->memory_reclaim_info.memory_reclaim_info_warm_cold_list,&p_file_stat->file_area_warm_cold,scan_file_area_max_for_memory_reclaim,"warm_cold_list");
 
-			scan_file_area_count += direct_recliam_file_area_for_one_list(&direct_recliam_param,&p_hot_cold_file_global->memory_reclaim_info.memory_reclaim_info_warm_cold_list,&p_file_stat->file_area_warm_cold,scan_file_area_max_for_memory_reclaim,NULL);
-
-			if(!is_original_max_zone_tiny(p_hot_cold_file_global)){
-				msleep(10);
-				if(!is_original_max_zone_tiny(p_hot_cold_file_global))
+				if(!is_original_max_zone_tiny(p_hot_cold_file_global)){
 					goto reclaim_done;
-
-				if(retry_count ++ < 3){
-					goto reclaim_warm_cold_list;
 				}
-			}
+			}else
+				break;
 		}
+
+		/*回收遇到的热file_area而失败的移动回原链表头，保证下次从链表尾回遍历到的file_area是新的file_area*/
+		list_splice_init(&file_area_free_fail_list,&p_file_stat->file_area_warm_cold);
 	}
 
 
-	retry_count = 0;
 	if(p_hot_cold_file_global->memory_still_memrgency_after_reclaim >= 2){
-reclaim_warm_middle_list:
-		if(!list_empty(&p_global_file_stat->file_area_warm_middle)){
-			/*回收的page而扫描的file_area数由reclaim_target_pages决定，一个file_area对应4个page*/
-			scan_file_area_max_for_memory_reclaim = (p_hot_cold_file_global->max_zone_high_wmark_tiny - zone_page_state(p_hot_cold_file_global->zone[MAX_PAGES_ZONE], NR_FREE_PAGES)) >> 2;
+		for(i = 0;i < 3;i ++){
+			if(!list_empty(&p_global_file_stat->file_area_warm_middle)){
+				/*回收的page而扫描的file_area数由reclaim_target_pages决定，一个file_area对应4个page*/
+				scan_file_area_max_for_memory_reclaim = (p_hot_cold_file_global->max_zone_high_wmark_tiny - zone_page_state(p_hot_cold_file_global->zone[MAX_PAGES_ZONE], NR_FREE_PAGES)) >> 2;
 
-			scan_file_area_count += direct_recliam_file_area_for_one_list(&direct_recliam_param,&p_hot_cold_file_global->memory_reclaim_info.memory_reclaim_info_warm_middle_list,&p_global_file_stat->file_area_warm_middle,scan_file_area_max_for_memory_reclaim,NULL);
+				scan_file_area_count += direct_recliam_file_area_for_one_list(&direct_recliam_param,&p_hot_cold_file_global->memory_reclaim_info.memory_reclaim_info_warm_middle_list,&p_global_file_stat->file_area_warm_middle,scan_file_area_max_for_memory_reclaim,"warm_middle_list");
 
-			if(!is_original_max_zone_tiny(p_hot_cold_file_global)){
-				msleep(10);
+				if(!is_original_max_zone_tiny(p_hot_cold_file_global)){
+					goto reclaim_done;
+
+				}
+			}else
+				break;
+		}
+		/*回收遇到的热file_area而失败的移动回原链表头，保证下次从链表尾回遍历到的file_area是新的file_area*/
+		list_splice_init(&file_area_free_fail_list,&p_global_file_stat->file_area_warm_middle);
+	}
+
+
+	/*直接遍历file_stat->warm、file_stat->warm_hot链表上的file_area*/
+	if(p_hot_cold_file_global->memory_still_memrgency_after_reclaim >= 2){
+
+		/*writeonly文件不支持already_traversed，无限制回收它的file_area*/
+		if(!file_stat_in_writeonly_base(p_file_stat_base)){
+			/*把该文件所有的file_area都扫描过了，设置already_traversed标记，后续一段时间不再扫描该file_stat了*/
+			set_file_stat_in_already_traversed_base(p_file_stat_base);
+			p_file_stat_base->recent_traverse_age = p_hot_cold_file_global->global_age;
+		}
+
+		/*置NULL说明回收时遇到热file_area，不把file_area移动到file_stat->warm链表*/
+		direct_recliam_param.file_area_warm_list = NULL;
+
+
+		if(!is_cache_file){
+			/*回收file_stat->in_cache_list链表上的file_area*/
+			direct_recliam_param.file_area_from_in_cache_list = 1;
+			for(i = 0;i < 3;i ++){
+				if(!list_empty(&p_file_stat->file_area_in_cache)){
+					scan_file_area_count += direct_recliam_file_area_for_one_list(&direct_recliam_param,NULL,&p_file_stat->file_area_in_cache,-1,"in_cache_list");
+				}else
+					break;
+			}
+			/*回收file_stat->in_cache_list链表上的file_area结束后，立即清0，否则会影响后续的内存回收*/
+			direct_recliam_param.file_area_from_in_cache_list = 0;
+			/*回收失败的file_area再移动到原链表*/
+			list_splice_init(&file_area_free_fail_list,&p_file_stat->file_area_in_cache);
+		}
+
+		/*置1回收file_stat->warm、warm_hot、warm_middle_hot链表的file_area*/
+		direct_recliam_param.file_area_from_warm_list = 1;
+
+		if(is_cache_file)
+			direct_recliam_param.file_area_free_age_dx = 10;
+		else
+			direct_recliam_param.file_area_free_age_dx = 60;//10分钟
+		/*冷热up/down的file_area，不能直接移动到p_file_stat->file_area_warm_hot、warm链表，否则下边回收p_file_stat->file_area_warm_hot链表上的file_area，依然会再次遍历到该file_area，浪费cpu。于是先移动到临时链表，等本函数内存回收结束再一次性移动到p_file_stat->file_area_warm_hot链表*/
+		direct_recliam_param.file_area_up_list = &file_area_warm_middle_hot_list;
+		direct_recliam_param.file_area_down_list = &file_area_warm_middle_list;
+		direct_recliam_param.up_list_num = POS_WARM_MIDDLE_HOT;
+		direct_recliam_param.down_list_num = POS_WARM_MIDDLE;
+		for(i = 0;i < 3;i ++){
+			if(!list_empty(&p_file_stat->file_area_warm)){
+				scan_file_area_count += direct_recliam_file_area_for_one_list(&direct_recliam_param,&p_hot_cold_file_global->memory_reclaim_info.memory_reclaim_info_warm_list,&p_file_stat->file_area_warm,-1,"warm_list");
+				if(!is_original_max_zone_tiny(p_hot_cold_file_global))
+					goto reclaim_done;
+			}else
+				break;
+		}
+		/*回收遇到的热file_area而失败的移动回原链表头，保证下次从链表尾回遍历到的file_area是新的file_area*/
+		list_splice_init(&file_area_free_fail_list,&p_file_stat->file_area_warm);
+
+
+		if(is_cache_file)
+			direct_recliam_param.file_area_free_age_dx = 30;
+		else
+			direct_recliam_param.file_area_free_age_dx = 130;//20分钟
+									 //
+		direct_recliam_param.file_area_up_list = &file_area_warm_hot_list;
+		direct_recliam_param.file_area_down_list = &file_area_warm_list;
+		direct_recliam_param.up_list_num = POS_WARM_HOT;
+		direct_recliam_param.down_list_num = POS_WARM;
+		for(i = 0;i < 3;i ++){
+			if(!list_empty(&p_global_file_stat->file_area_warm_middle_hot)){
+				scan_file_area_count += direct_recliam_file_area_for_one_list(&direct_recliam_param,&p_hot_cold_file_global->memory_reclaim_info.memory_reclaim_info_warm_middle_hot_list,&p_global_file_stat->file_area_warm_middle_hot,-1,"warm_middle_hot_list");
+				if(!is_original_max_zone_tiny(p_hot_cold_file_global))
+					goto reclaim_done;
+			}else
+				break;
+		}
+		/*回收遇到的热file_area而失败的移动回原链表头，保证下次从链表尾回遍历到的file_area是新的file_area*/
+		list_splice_init(&file_area_free_fail_list,&p_global_file_stat->file_area_warm_middle_hot);
+
+
+		if(is_cache_file)
+			direct_recliam_param.file_area_free_age_dx = 60;
+		else
+			direct_recliam_param.file_area_free_age_dx = 180;//30分钟
+		
+		direct_recliam_param.file_area_up_list = &p_file_stat->file_area_hot;
+		direct_recliam_param.file_area_down_list = &file_area_warm_middle_hot_list;
+		direct_recliam_param.up_list_num = -1;
+		direct_recliam_param.down_list_num = POS_WARM_MIDDLE_HOT;
+		for(i = 0;i < 3;i ++){
+			if(!list_empty(&p_file_stat->file_area_warm_hot)){
+				scan_file_area_count += direct_recliam_file_area_for_one_list(&direct_recliam_param,&p_hot_cold_file_global->memory_reclaim_info.memory_reclaim_info_warm_hot_list,&p_file_stat->file_area_warm_hot,-1,"warm_hot_list");
 				if(!is_original_max_zone_tiny(p_hot_cold_file_global))
 					goto reclaim_done;
 
-				if(retry_count ++ < 3){
-					goto reclaim_warm_middle_list;
-				}
-			}
+			}else
+				break;
 		}
+		/*回收遇到的热file_area而失败的移动回原链表头，保证下次从链表尾回遍历到的file_area是新的file_area*/
+		list_splice_init(&file_area_free_fail_list,&p_file_stat->file_area_warm_hot);
 	}
+
 
 #if 0
 	/*内存紧张模式，又是只写文件，直接从file_stat->warm链表回收page。writeonly文件的file_area，只会从warm链表移动到writeonly_or_cold链表。cache文件转成mmap会清理掉file_stat_in_writeonly标记，但是如果是直接mmmp映射的文件，就没有机会清理了，因此必须加上is_cache_file限制*/
@@ -7222,6 +7755,8 @@ reclaim_warm_middle_list:
 		}
 	}
 #endif
+
+#if 0
 	/* 新加的代码，如果内存紧张memory_still_memrgency_after_reclaim很大，即迟迟回收不到内存。那也会收file_stat->warm_hot和hot链表的file_area。
 	 * 刚开机5分钟，禁止强制回收page，此时大量file_area还没有扫描过*/
 	if(p_hot_cold_file_global->memory_still_memrgency_after_reclaim >= 5 && is_original_max_zone_tiny(p_hot_cold_file_global) && p_hot_cold_file_global->global_age > 30){
@@ -7250,7 +7785,7 @@ reclaim_warm_middle_list:
 			scan_file_area_count += direct_recliam_file_area_for_one_list(&direct_recliam_param,&p_hot_cold_file_global->memory_reclaim_info.memory_reclaim_info_warm_middle_list,&p_global_file_stat->file_area_warm_middle,scan_file_area_max_for_memory_reclaim,"warm_middle_list");
 		if(!is_original_max_zone_tiny(p_hot_cold_file_global))
 			goto reclaim_done;
-#if 0
+
 		if(!list_empty(&p_file_stat->file_area_warm) && p_hot_cold_file_global->memory_still_memrgency_after_reclaim >= 4)
 			scan_file_area_count += direct_recliam_file_area_for_one_list(&direct_recliam_param,&p_hot_cold_file_global->memory_reclaim_info.memory_reclaim_info_warm_list,&p_file_stat->file_area_warm,scan_file_area_max_for_memory_reclaim,"warm_list");
 		if(!is_original_max_zone_tiny(p_hot_cold_file_global))
@@ -7300,8 +7835,8 @@ reclaim_warm_middle_list:
 			direct_recliam_param.no_set_in_free_list = 1;
 			scan_file_area_count += direct_recliam_file_area_for_one_list(&direct_recliam_param,&p_hot_cold_file_global->memory_reclaim_info.memory_reclaim_info_free_list,&p_file_stat->file_area_free,scan_file_area_max_for_memory_reclaim,"free_list");
 		}
-#endif			
 	}
+#endif			
 
 reclaim_done:
 	if(!is_original_max_zone_tiny(p_hot_cold_file_global))
@@ -7312,6 +7847,12 @@ reclaim_done:
 
 	/*在参与内存回收过程，发现访问过的file_area再移动回file_area_warm链表*/
 	list_splice_init(&file_area_warm_list,&p_global_file_stat->file_stat.file_area_warm);
+
+
+	/*移动到warm、warm_middle、warm_middle_hot临时链表的file_area，在内存回收结束时才能移动到对应的file_stat链表*/
+	list_splice_init(&file_area_warm_middle_hot_list,&p_global_file_stat->file_area_warm_middle_hot);
+	list_splice_init(&file_area_warm_hot_list,&p_global_file_stat->file_stat.file_area_warm_hot);
+	list_splice_init(&file_area_warm_middle_list,&p_global_file_stat->file_area_warm_middle);
 
 	free_pages = p_hot_cold_file_global->hot_cold_file_shrink_counter.free_pages_count;
 	p_global_file_stat->file_stat.reclaim_pages += free_pages;
@@ -7336,10 +7877,15 @@ static unsigned int direct_recliam_file_area_for_file_stat(struct hot_cold_file_
 	struct file_stat_base *p_file_stat_base = &p_file_stat->file_stat_base;
 	LIST_HEAD(file_area_real_free);
 	LIST_HEAD(file_area_warm_list);
+	LIST_HEAD(file_area_free_fail_list);
+
+	LIST_HEAD(file_area_warm_hot_list);
+	LIST_HEAD(file_area_warm_cold_list);
+
 	//struct shrink_param shrink_param;
 	char is_cache_file = file_stat_in_cache_file_base(p_file_stat_base);
 	//char is_writeonly_file = file_stat_in_writeonly_base(p_file_stat_base);
-	char retry_count;
+	char i;
 	struct direct_recliam_param direct_recliam_param;
 
         /*内存超过阈值不回收内存。但是此时如果内存MEMORY_LITTLE_RECLAIM，也回收不到一个page了，MEMORY_LITTLE_RECLAIM的内存阈值很大*/	
@@ -7354,6 +7900,7 @@ static unsigned int direct_recliam_file_area_for_file_stat(struct hot_cold_file_
 		return 0;
 	}
 
+	memset(&direct_recliam_param,0,sizeof(struct direct_recliam_param));
 	direct_recliam_param.p_hot_cold_file_global = p_hot_cold_file_global;
 	direct_recliam_param.p_file_stat_base = p_file_stat_base;
 	direct_recliam_param.p_current_scan_file_stat_info = p_current_scan_file_stat_info;
@@ -7363,73 +7910,170 @@ static unsigned int direct_recliam_file_area_for_file_stat(struct hot_cold_file_
 	direct_recliam_param.force_reclaim_page = 0;
 	direct_recliam_param.file_area_from_hot_list = 0;
 	direct_recliam_param.no_set_in_free_list = 0;
+	direct_recliam_param.file_area_free_age_dx = 0;
+	direct_recliam_param.file_area_from_warm_list = 0;
+	direct_recliam_param.file_area_up_list = NULL;
+	direct_recliam_param.file_area_down_list = NULL;
+	direct_recliam_param.up_list_num = -1;
+	direct_recliam_param.down_list_num = -1;
+	direct_recliam_param.file_area_from_in_cache_list = 0;
+	direct_recliam_param.file_area_free_fail_list = &file_area_free_fail_list;
 
+
+	/*黑名单文件的file_area必须得冷10分钟才能回收*/
+	if(file_stat_in_blacklist_base(p_file_stat_base))
+		direct_recliam_param.file_area_free_age_dx = 60;
 
 	/*每次内存回收前先对free_pages_count清0*/
 	p_hot_cold_file_global->hot_cold_file_shrink_counter.free_pages_count = 0;
 
 	/*回收的page而扫描的file_area数由reclaim_target_pages决定，一个file_area对应4个page*/
 	scan_file_area_max_for_memory_reclaim = (p_hot_cold_file_global->max_zone_high_wmark_tiny - zone_page_state(p_hot_cold_file_global->zone[MAX_PAGES_ZONE], NR_FREE_PAGES)) >> 2;
+	//if(!IS_MEMORY_ENOUGH(p_hot_cold_file_global) && p_hot_cold_file_global->memory_still_memrgency_after_reclaim >= 1)
+	//	scan_file_area_max_for_memory_reclaim = -1;
 
-	retry_count = 0;
-reclaim_writeonly_list:
-	if(!list_empty(&p_file_stat->file_area_writeonly_or_cold)){
-		scan_file_area_count += direct_recliam_file_area_for_one_list(&direct_recliam_param,&p_hot_cold_file_global->memory_reclaim_info.memory_reclaim_info_writeonly_list,&p_file_stat->file_area_writeonly_or_cold,scan_file_area_max_for_memory_reclaim,NULL);
+	/* 内存回收cold_file_isolate_lru_pages_and_shrink()函数里，会把回收失败的file_area移动到file_area_free_fail_list临时链表，
+	 * 而内存回收成功的file_area移动到file_stat->free链表。file_area_writeonly_or_cold链表很容易空，就不再遍历该链表了。因此
+	 * 这个for循环，可以连续不断的从file_area_writeonly_or_cold链表尾回收新的file_area，一旦链表空就break结束遍历*/
+	for(i = 0;i < 3;i ++){
+		if(!list_empty(&p_file_stat->file_area_writeonly_or_cold)){
+			scan_file_area_count += direct_recliam_file_area_for_one_list(&direct_recliam_param,&p_hot_cold_file_global->memory_reclaim_info.memory_reclaim_info_writeonly_list,&p_file_stat->file_area_writeonly_or_cold,scan_file_area_max_for_memory_reclaim,"writeonly_or_cold_list");
 
-		/* 存在一个问题：现在新的内存回收方案，scan_file_area和scan_file_stat个数，在内存pressure模式下，就是-1。就是不再限制。
-		 * 这样预期的目的时，内存 紧张时第一轮内存扫描计数，一定把所有文件的file_stat->file_area_writeonly_or_cold链表上的file_area
-		 * 都扫描一遍了，并回收了这些file_area的内存page。然后，内存依然紧张，那就令memory_still_memrgency_after_reclaim加1。
-		 * 接着新的一轮内存回收，开始回收file_stat->file_area_warm_cold链表上的file_area的page。等这第2轮内存结束，依然内存紧张，
-		 * 则memory_still_memrgency_after_reclaim继续加1，变为3，然后开始回收file_stat->file_area_warm链表上的file_area的page。
-		 * 没错，就是每轮内存回收，回收更热一级的warm链表的file_area的page。由于，scan_file_area和scan_file_stat个数是-1，这就
-		 * 保证每轮内存回收，一定会扫描所有文件的file_stat->file_area_writeonly_or_cold、warm_cold、warm链表上的file_area的page，
-		 * 不会因为scan file_area和file_stat个数超过最大值而中途退出。但是存在一些特殊情况
-		 * 1:扫描到一半的global->temp链表上的文件的file_stat->writeonly_or_cold链表上的file_area后，内存充足了，于是
-		 * is_memory_tiny_but_max_zone_enouth()成立而中途退出内存回收。这就导致有很多文件file_stat还没有扫描过。这点问题不大
-		 *
-		 * 2:扫描global->large链表上的file_stat1->writeonly_or_cold链表上一半的file_area后，内存充足了，于是
-		 * if(!is_original_max_zone_tiny(p_hot_cold_file_global))成立而中途退出。当退出到主函数async_memory_reclaim_main_thread()
-		 * 时，业务进程大量消耗内存，内存又紧张了。该函数默认上次内存回收没有回收到充足的内存，于是memory_still_memrgency_after_reclaim
-		 * 错误加1。导致下次内存回收，就能回收更热一级的file_stat->warm链表上的file_area的page了，这容易refault了。并且，刚才
-		 * file_stat1->writeonly_or_cold链表上还有一半的file_area没有扫描而回收，白白占着内存而去回收file_stat->warm链表上的file_area
-		 * 的page。为了解决这个问题，1:在回收file_stat1->file_area_writeonly_or_cold链表的file_area的page后，如果内存充足，则休眠10ms，
-		 * 如果内存依然充足，才能退出内存回收。否则，内存又紧张了，于是检测一次file_stat->file_area_writeonly_or_cold链表是否空，
-		 * 非空的话继续回收file_stat1->file_area_writeonly_or_cold链表链表上的file_area的page。最后再说明一点，如果把每个文件
-		 * file_stat->warm链表的file_area遍历后，内存依然紧张，每次内存回收后memory_still_memrgency_after_reclaim依然加1。
-		 * 而随着memory_still_memrgency_after_reclaim加大，开始回收每个file_stat，包括global_file_stat的warm_hot、warm_middle_hot、
-		 * hot、refault、mapcount链表上的file_area。memory_still_memrgency_after_reclaim每加1，就回收更热一级file_stat->warm链表的file_area*/
-		/*内存回收内存充足了，结束内存回收*/
-		if(!is_original_max_zone_tiny(p_hot_cold_file_global)){
-			msleep(10);
-			if(!is_original_max_zone_tiny(p_hot_cold_file_global))
-				goto reclaim_done;
-
-			if(retry_count ++ < 3){
-				goto reclaim_writeonly_list;
+			/* 存在一个问题：现在新的内存回收方案，scan_file_area和scan_file_stat个数，在内存pressure模式下，就是-1。就是不再限制。
+			 * 这样预期的目的时，内存 紧张时第一轮内存扫描计数，一定把所有文件的file_stat->file_area_writeonly_or_cold链表上的file_area
+			 * 都扫描一遍了，并回收了这些file_area的内存page。然后，内存依然紧张，那就令memory_still_memrgency_after_reclaim加1。
+			 * 接着新的一轮内存回收，开始回收file_stat->file_area_warm_cold链表上的file_area的page。等这第2轮内存结束，依然内存紧张，
+			 * 则memory_still_memrgency_after_reclaim继续加1，变为3，然后开始回收file_stat->file_area_warm链表上的file_area的page。
+			 * 没错，就是每轮内存回收，回收更热一级的warm链表的file_area的page。由于，scan_file_area和scan_file_stat个数是-1，这就
+			 * 保证每轮内存回收，一定会扫描所有文件的file_stat->file_area_writeonly_or_cold、warm_cold、warm链表上的file_area的page，
+			 * 不会因为scan file_area和file_stat个数超过最大值而中途退出。但是存在一些特殊情况
+			 * 1:扫描到一半的global->temp链表上的文件的file_stat->writeonly_or_cold链表上的file_area后，内存充足了，于是
+			 * is_memory_tiny_but_max_zone_enouth()成立而中途退出内存回收。这就导致有很多文件file_stat还没有扫描过。这点问题不大
+			 *
+			 * 2:扫描global->large链表上的file_stat1->writeonly_or_cold链表上一半的file_area后，内存充足了，于是
+			 * if(!is_original_max_zone_tiny(p_hot_cold_file_global))成立而中途退出。当退出到主函数async_memory_reclaim_main_thread()
+			 * 时，业务进程大量消耗内存，内存又紧张了。该函数默认上次内存回收没有回收到充足的内存，于是memory_still_memrgency_after_reclaim
+			 * 错误加1。导致下次内存回收，就能回收更热一级的file_stat->warm链表上的file_area的page了，这容易refault了。并且，刚才
+			 * file_stat1->writeonly_or_cold链表上还有一半的file_area没有扫描而回收，白白占着内存而去回收file_stat->warm链表上的file_area
+			 * 的page。为了解决这个问题，1:在回收file_stat1->file_area_writeonly_or_cold链表的file_area的page后，如果内存充足，则休眠10ms，
+			 * 如果内存依然充足，才能退出内存回收。否则，内存又紧张了，于是检测一次file_stat->file_area_writeonly_or_cold链表是否空，
+			 * 非空的话继续回收file_stat1->file_area_writeonly_or_cold链表链表上的file_area的page。最后再说明一点，如果把每个文件
+			 * file_stat->warm链表的file_area遍历后，内存依然紧张，每次内存回收后memory_still_memrgency_after_reclaim依然加1。
+			 * 而随着memory_still_memrgency_after_reclaim加大，开始回收每个file_stat，包括global_file_stat的warm_hot、warm_middle_hot、
+			 * hot、refault、mapcount链表上的file_area。memory_still_memrgency_after_reclaim每加1，就回收更热一级file_stat->warm链表的file_area*/
+			/*内存回收内存充足了，结束内存回收*/
+			if(!is_original_max_zone_tiny(p_hot_cold_file_global)){
+					goto reclaim_done;
 			}
+		}else
+			break;
+	}
+	/*把file_area_writeonly_or_cold链表上回收失败的file_area再移动回file_area_writeonly_or_cold链表头，不能是链表尾，保证下次内存回收从链表尾遍历到新的file_area*/
+	list_splice_init(&file_area_free_fail_list,&p_file_stat->file_area_writeonly_or_cold);
+
+	if(p_hot_cold_file_global->memory_still_memrgency_after_reclaim >= 1){
+		for(i = 0;i < 3;i ++){
+			if(!list_empty(&p_file_stat->file_area_warm_cold)){
+				/*回收的page而扫描的file_area数由reclaim_target_pages决定，一个file_area对应4个page*/
+				scan_file_area_max_for_memory_reclaim = (p_hot_cold_file_global->max_zone_high_wmark_tiny - zone_page_state(p_hot_cold_file_global->zone[MAX_PAGES_ZONE], NR_FREE_PAGES)) >> 2;
+
+				scan_file_area_count += direct_recliam_file_area_for_one_list(&direct_recliam_param,&p_hot_cold_file_global->memory_reclaim_info.memory_reclaim_info_warm_cold_list,&p_file_stat->file_area_warm_cold,scan_file_area_max_for_memory_reclaim,"warm_cold_list");
+
+				if(!is_original_max_zone_tiny(p_hot_cold_file_global))
+					goto reclaim_done;
+			}else
+				break;
 		}
+		/*把file_area_warm_cold链表上回收失败的file_area再移动回file_area_warm_cold链表头，不能是链表尾，保证下次内存回收从链表尾遍历到新的file_area*/
+		list_splice_init(&file_area_free_fail_list,&p_file_stat->file_area_warm_cold);
 	}
 
-	retry_count = 0;
-	if(p_hot_cold_file_global->memory_still_memrgency_after_reclaim >= 1){
-reclaim_warm_cold_list:
-		if(!list_empty(&p_file_stat->file_area_warm_cold)){
-			/*回收的page而扫描的file_area数由reclaim_target_pages决定，一个file_area对应4个page*/
-			scan_file_area_max_for_memory_reclaim = (p_hot_cold_file_global->max_zone_high_wmark_tiny - zone_page_state(p_hot_cold_file_global->zone[MAX_PAGES_ZONE], NR_FREE_PAGES)) >> 2;
+	/*直接遍历file_stat->warm、file_stat->warm_hot链表上的file_area*/
+	if(p_hot_cold_file_global->memory_still_memrgency_after_reclaim >= 2){
 
-			scan_file_area_count += direct_recliam_file_area_for_one_list(&direct_recliam_param,&p_hot_cold_file_global->memory_reclaim_info.memory_reclaim_info_warm_cold_list,&p_file_stat->file_area_warm_cold,scan_file_area_max_for_memory_reclaim,NULL);
+		/*writeonly文件不支持already_traversed，无限制回收它的file_area*/
+		if(!file_stat_in_writeonly_base(p_file_stat_base)){
+			/*把该文件所有的file_area都扫描过了，设置already_traversed标记，后续一段时间不再扫描该file_stat了*/
+			set_file_stat_in_already_traversed_base(p_file_stat_base);
+			p_file_stat_base->recent_traverse_age = p_hot_cold_file_global->global_age;
+		}
 
-			if(!is_original_max_zone_tiny(p_hot_cold_file_global)){
-				msleep(10);
+		/*置NULL说明回收时遇到热file_area，不把file_area移动到file_stat->warm链表*/
+		direct_recliam_param.file_area_warm_list = NULL;
+
+		if(!is_cache_file){
+			/*回收file_stat->in_cache_list链表上的file_area*/
+			direct_recliam_param.file_area_from_in_cache_list = 1;
+			/*这里限定只有file_stat->in_cache链表上的file_area时，才能list_move移动file_area到其他file_stat链表*/
+			p_hot_cold_file_global->safe_list_move_file_area = 1;
+			/* p_file_stat->file_area_in_cache链表上的file_area在这里不需要特别处理，因为cold_file_isolate_lru_pages_and_shrink()函数里，
+			 * 看到file_area_free_age_dx是30，知道file_area必须冷超过5分钟才会回收它的page。否则就移动到file_area_free_fail_list临时链表，
+			 * 内存回收后再移动到回file_area_in_cache链表头。如果该链表上的file_area有page被mmap了，则会内存回收函数里执行
+			 * cold_file_isolate_lru_pages_and_shrink()->get_file_area_age_mmap()函数里移动到file_stat->warm链表，然后下边
+			 * 回收file_stat->warm链表上的file_area时，就会遍历到这个file_area，然后决定是否回收这个file_area的page*/
+			direct_recliam_param.file_area_free_age_dx = 30;
+			for(i = 0;i < 3;i ++){
+				if(!list_empty(&p_file_stat->file_area_in_cache)){
+					scan_file_area_count += direct_recliam_file_area_for_one_list(&direct_recliam_param,NULL,&p_file_stat->file_area_in_cache,-1,"in_cache_list");
+				}else
+					break;
+			}
+			p_hot_cold_file_global->safe_list_move_file_area = 0;
+			/*回收file_stat->in_cache_list链表上的file_area结束后，立即清0，否则会影响后续的内存回收*/
+			direct_recliam_param.file_area_from_in_cache_list = 0;
+			/*回收失败的file_area再移动到原链表*/
+			list_splice_init(&file_area_free_fail_list,&p_file_stat->file_area_in_cache);
+		}
+
+
+		if(is_cache_file)
+			direct_recliam_param.file_area_free_age_dx += 10;
+		else
+			direct_recliam_param.file_area_free_age_dx += 60;//10分钟
+
+		/*置1回收file_stat->warm、warm_hot、warm_middle_hot链表的file_area*/
+		direct_recliam_param.file_area_from_warm_list = 1;
+	
+	        /* 必须把down/up的file_area移动到file_area_warm_hot_list等临时链表，而不是file_stat->file_area_warm_hot链表。
+		 * 因为下边还会遍历file_stat->file_area_warm_hot的file_area，就遍历这些file_area两次了，浪费cpu*/
+		direct_recliam_param.file_area_up_list = &file_area_warm_hot_list;
+		direct_recliam_param.file_area_down_list = &file_area_warm_cold_list;
+		direct_recliam_param.up_list_num = POS_WARM_HOT;
+		direct_recliam_param.down_list_num = POS_WARM_COLD;
+		for(i = 0;i < 3;i ++){
+			if(!list_empty(&p_file_stat->file_area_warm)){
+				scan_file_area_count += direct_recliam_file_area_for_one_list(&direct_recliam_param,&p_hot_cold_file_global->memory_reclaim_info.memory_reclaim_info_warm_list,&p_file_stat->file_area_warm,-1,"warm_list");
+				if(!is_original_max_zone_tiny(p_hot_cold_file_global))
+					goto reclaim_done;
+			}else
+				break;
+		}
+		/*回收遇到的热file_area而失败的移动回原链表头，保证下次从链表尾回遍历到的file_area是新的file_area*/
+		list_splice_init(&file_area_free_fail_list,&p_file_stat->file_area_warm);
+
+
+		if(is_cache_file)
+			direct_recliam_param.file_area_free_age_dx += 20;
+		else
+			direct_recliam_param.file_area_free_age_dx += 60;//30分钟
+
+		direct_recliam_param.file_area_up_list = &p_file_stat->file_area_hot;
+		direct_recliam_param.file_area_down_list = &file_area_warm_list;
+		direct_recliam_param.up_list_num = -1;
+		direct_recliam_param.down_list_num = POS_WARM;
+		for(i = 0;i < 3;i ++){
+			if(!list_empty(&p_file_stat->file_area_warm_hot)){
+				scan_file_area_count += direct_recliam_file_area_for_one_list(&direct_recliam_param,&p_hot_cold_file_global->memory_reclaim_info.memory_reclaim_info_warm_hot_list,&p_file_stat->file_area_warm_hot,-1,"warm_hot_list");
 				if(!is_original_max_zone_tiny(p_hot_cold_file_global))
 					goto reclaim_done;
 
-				if(retry_count ++ < 3){
-					goto reclaim_warm_cold_list;
-				}
-			}
+			}else
+				break;
 		}
+		/*回收遇到的热file_area而失败的移动回原链表头，保证下次从链表尾回遍历到的file_area是新的file_area*/
+		list_splice_init(&file_area_free_fail_list,&p_file_stat->file_area_warm_hot);
 	}
+
 #if 0
 	/*内存紧张模式，又是只写文件，直接从file_stat->warm链表回收page。writeonly文件的file_area，只会从warm链表移动到writeonly_or_cold链表。cache文件转成mmap会清理掉file_stat_in_writeonly标记，但是如果是直接mmmp映射的文件，就没有机会清理了，因此必须加上is_cache_file限制*/
 	if(p_hot_cold_file_global->memory_still_memrgency_after_reclaim >= 2 || 
@@ -7448,6 +8092,7 @@ reclaim_warm_cold_list:
 	}
 #endif
 
+#if 0
 	/*新加的代码，如果内存紧张memory_still_memrgency_after_reclaim很大，即迟迟回收不到内存。那也会收file_stat->warm_hot和hot链表的file_area*/
 	/*刚开机5分钟，禁止强制回收page，此时大量file_area还没有扫描过*/
 	if(p_hot_cold_file_global->memory_still_memrgency_after_reclaim >= 3 && is_original_max_zone_tiny(p_hot_cold_file_global) &&  p_hot_cold_file_global->global_age > 30){
@@ -7471,7 +8116,7 @@ reclaim_warm_cold_list:
 			scan_file_area_count += direct_recliam_file_area_for_one_list(&direct_recliam_param,&p_hot_cold_file_global->memory_reclaim_info.memory_reclaim_info_warm_cold_list,&p_file_stat->file_area_warm_cold,scan_file_area_max_for_memory_reclaim,"warm_cold_list");
 		if(!is_original_max_zone_tiny(p_hot_cold_file_global))
 			goto reclaim_done;
-#if 0
+
 		if(!list_empty(&p_file_stat->file_area_warm) && p_hot_cold_file_global->memory_still_memrgency_after_reclaim >= 3)
 			scan_file_area_count += direct_recliam_file_area_for_one_list(&direct_recliam_param,&p_hot_cold_file_global->memory_reclaim_info.memory_reclaim_info_warm_list,&p_file_stat->file_area_warm,scan_file_area_max_for_memory_reclaim,"warm_list");
 		if(!is_original_max_zone_tiny(p_hot_cold_file_global))
@@ -7499,8 +8144,8 @@ reclaim_warm_cold_list:
 			if(!list_empty(&p_file_stat->file_area_free))
 				scan_file_area_count += direct_recliam_file_area_for_one_list(&direct_recliam_param,&p_hot_cold_file_global->memory_reclaim_info.memory_reclaim_info_free_list,&p_file_stat->file_area_free,scan_file_area_max_for_memory_reclaim,"free_list");
 		}
-#endif			
 	}
+#endif			
 
 reclaim_done:	
 	if(!is_original_max_zone_tiny(p_hot_cold_file_global))
@@ -7511,6 +8156,10 @@ reclaim_done:
 
 	/*在参与内存回收过程，发现访问过的file_area再移动回file_area_warm链表*/
 	list_splice_init(&file_area_warm_list,&p_file_stat->file_area_warm);
+
+	/*移动到file_stat->warm、warm_cold临时链表的file_area，在内存回收结束时才能移动到对应的file_stat链表*/
+	list_splice_init(&file_area_warm_hot_list,&p_file_stat->file_area_warm_hot);
+	list_splice_init(&file_area_warm_cold_list,&p_file_stat->file_area_warm_cold);
 
 	free_pages = p_hot_cold_file_global->hot_cold_file_shrink_counter.free_pages_count;
 	p_file_stat->reclaim_pages += free_pages;
@@ -7744,35 +8393,35 @@ static void  print_file_stat_memory_reclaim_info(struct file_stat_base *p_file_s
 	if(p_file_stat_base->mapping)
 		nrpages = p_file_stat_base->mapping->nrpages;
 
-	printk("%s memory_pressure_level:%d memory_still_memrgency_after_reclaim:%d all_reclaim_pages_one_period:%d file_stat:0x%llx pages:%ld status 0x%x is_cache_file:%d is_global:%d is_writeonly_file:%d scan_file_area_count:%d scan_file_area_max:%d scan_exit_file_area_count:%d scan_zero_page_file_area_count:%d warm_list_file_area_up_count:%d warm_list_file_area_down_count:%d warm_list_file_area_to_writeonly_list_count:%d warm_list_file_area_to_writeonly_list_count_cold:%d direct_reclaim_pages_form_writeonly_file:%d scan_file_area_count_form_writeonly_file:%d scan_other_list_file_area_count:%d scan_file_area_max_for_memory_reclaim:%d scan_file_area_count_reclaim_fail:%d\n",__func__,p_hot_cold_file_global->memory_pressure_level,p_hot_cold_file_global->memory_still_memrgency_after_reclaim,p_hot_cold_file_global->all_reclaim_pages_one_period,(u64)p_file_stat_base,nrpages,p_file_stat_base->file_stat_status,file_stat_in_cache_file_base(p_file_stat_base),file_stat_in_global_base(p_file_stat_base),file_stat_in_writeonly_base(p_file_stat_base),p_memory_reclaim_info->scan_file_area_count,p_memory_reclaim_info->scan_file_area_max,p_memory_reclaim_info->scan_exit_file_area_count,p_memory_reclaim_info->scan_zero_page_file_area_count,p_memory_reclaim_info->warm_list_file_area_up_count,p_memory_reclaim_info->warm_list_file_area_down_count,p_memory_reclaim_info->warm_list_file_area_to_writeonly_list_count,p_memory_reclaim_info->warm_list_file_area_to_writeonly_list_count_cold,p_memory_reclaim_info->direct_reclaim_pages_form_writeonly_file,p_memory_reclaim_info->scan_file_area_count_form_writeonly_file,p_memory_reclaim_info->scan_other_list_file_area_count,p_memory_reclaim_info->scan_file_area_max_for_memory_reclaim,p_memory_reclaim_info->scan_file_area_count_reclaim_fail);
+	printk("%s memory_pressure_level:%d memory_still_memrgency_after_reclaim:%d all_reclaim_pages_one_period:%d file_stat:0x%llx pages:%ld status 0x%x is_cache_file:%d is_global:%d is_writeonly_file:%d scan_file_area_count:%d scan_file_area_max:%d scan_exit_file_area_count:%d scan_zero_page_file_area_count:%d warm_list_file_area_up_count:%d warm_list_file_area_down_count:%d warm_list_file_area_to_writeonly_list_count:%d warm_list_file_area_to_writeonly_list_count_cold:%d direct_reclaim_pages_form_writeonly_file:%d scan_file_area_count_form_writeonly_file:%d scan_other_list_file_area_count:%d scan_file_area_max_for_memory_reclaim:%d scan_file_area_count_dirty_or_other:%d\n",__func__,p_hot_cold_file_global->memory_pressure_level,p_hot_cold_file_global->memory_still_memrgency_after_reclaim,p_hot_cold_file_global->all_reclaim_pages_one_period,(u64)p_file_stat_base,nrpages,p_file_stat_base->file_stat_status,file_stat_in_cache_file_base(p_file_stat_base),file_stat_in_global_base(p_file_stat_base),file_stat_in_writeonly_base(p_file_stat_base),p_memory_reclaim_info->scan_file_area_count,p_memory_reclaim_info->scan_file_area_max,p_memory_reclaim_info->scan_exit_file_area_count,p_memory_reclaim_info->scan_zero_page_file_area_count,p_memory_reclaim_info->warm_list_file_area_up_count,p_memory_reclaim_info->warm_list_file_area_down_count,p_memory_reclaim_info->warm_list_file_area_to_writeonly_list_count,p_memory_reclaim_info->warm_list_file_area_to_writeonly_list_count_cold,p_memory_reclaim_info->direct_reclaim_pages_form_writeonly_file,p_memory_reclaim_info->scan_file_area_count_form_writeonly_file,p_memory_reclaim_info->scan_other_list_file_area_count,p_memory_reclaim_info->scan_file_area_max_for_memory_reclaim,p_memory_reclaim_info->scan_file_area_count_dirty_or_other);
 
 	p_memory_info  = &p_memory_reclaim_info->memory_reclaim_info_writeonly_list;
-	printk("writeonly_list reclaim_pages_count:%d scan_file_area_count_in_reclaim:%d scan_zero_page_file_area_count_in_reclaim:%d scan_warm_file_area_count:%d scan_file_area_count_reclaim_fail:%d\n",p_memory_info->reclaim_pages_count,p_memory_info->scan_file_area_count_in_reclaim,p_memory_info->scan_zero_page_file_area_count_in_reclaim,p_memory_info->scan_warm_file_area_count,p_memory_info->scan_file_area_count_reclaim_fail);
+	printk("writeonly_list reclaim_pages_count:%d scan_file_area_count_in_reclaim:%d scan_zero_page_file_area_count_in_reclaim:%d scan_warm_file_area_count:%d scan_file_area_count_dirty_or_other:%d\n",p_memory_info->reclaim_pages_count,p_memory_info->scan_file_area_count_in_reclaim,p_memory_info->scan_zero_page_file_area_count_in_reclaim,p_memory_info->scan_warm_file_area_count,p_memory_info->scan_file_area_count_dirty_or_other);
 
 	p_memory_info  = &p_memory_reclaim_info->memory_reclaim_info_warm_cold_list;
 	if(p_memory_info->scan_file_area_count_in_reclaim)
-		printk("warm_cold_list reclaim_pages_count:%d scan_file_area_count_in_reclaim:%d scan_zero_page_file_area_count_in_reclaim:%d scan_warm_file_area_count:%d scan_file_area_count_reclaim_fail:%d\n",p_memory_info->reclaim_pages_count,p_memory_info->scan_file_area_count_in_reclaim,p_memory_info->scan_zero_page_file_area_count_in_reclaim,p_memory_info->scan_warm_file_area_count,p_memory_info->scan_file_area_count_reclaim_fail);
+		printk("warm_cold_list reclaim_pages_count:%d scan_file_area_count_in_reclaim:%d scan_zero_page_file_area_count_in_reclaim:%d scan_warm_file_area_count:%d scan_file_area_count_dirty_or_other:%d\n",p_memory_info->reclaim_pages_count,p_memory_info->scan_file_area_count_in_reclaim,p_memory_info->scan_zero_page_file_area_count_in_reclaim,p_memory_info->scan_warm_file_area_count,p_memory_info->scan_file_area_count_dirty_or_other);
 
 	p_memory_info  = &p_memory_reclaim_info->memory_reclaim_info_warm_middle_list;
 	if(p_memory_info->scan_file_area_count_in_reclaim)
-		printk("warm_middle_list reclaim_pages_count:%d scan_file_area_count_in_reclaim:%d scan_zero_page_file_area_count_in_reclaim:%d scan_warm_file_area_count:%d scan_file_area_count_reclaim_fail:%d\n",p_memory_info->reclaim_pages_count,p_memory_info->scan_file_area_count_in_reclaim,p_memory_info->scan_zero_page_file_area_count_in_reclaim,p_memory_info->scan_warm_file_area_count,p_memory_info->scan_file_area_count_reclaim_fail);
+		printk("warm_middle_list reclaim_pages_count:%d scan_file_area_count_in_reclaim:%d scan_zero_page_file_area_count_in_reclaim:%d scan_warm_file_area_count:%d scan_file_area_count_dirty_or_other:%d\n",p_memory_info->reclaim_pages_count,p_memory_info->scan_file_area_count_in_reclaim,p_memory_info->scan_zero_page_file_area_count_in_reclaim,p_memory_info->scan_warm_file_area_count,p_memory_info->scan_file_area_count_dirty_or_other);
 
 	p_memory_info  = &p_memory_reclaim_info->memory_reclaim_info_warm_list;
 	if(p_memory_info->scan_file_area_count_in_reclaim)
-		printk("warm_list reclaim_pages_count:%d scan_file_area_count_in_reclaim:%d scan_zero_page_file_area_count_in_reclaim:%d scan_warm_file_area_count:%d scan_file_area_count_reclaim_fail:%d\n",p_memory_info->reclaim_pages_count,p_memory_info->scan_file_area_count_in_reclaim,p_memory_info->scan_zero_page_file_area_count_in_reclaim,p_memory_info->scan_warm_file_area_count,p_memory_info->scan_file_area_count_reclaim_fail);
+		printk("warm_list reclaim_pages_count:%d scan_file_area_count_in_reclaim:%d scan_zero_page_file_area_count_in_reclaim:%d scan_warm_file_area_count:%d scan_file_area_count_dirty_or_other:%d\n",p_memory_info->reclaim_pages_count,p_memory_info->scan_file_area_count_in_reclaim,p_memory_info->scan_zero_page_file_area_count_in_reclaim,p_memory_info->scan_warm_file_area_count,p_memory_info->scan_file_area_count_dirty_or_other);
 
 	p_memory_info  = &p_memory_reclaim_info->memory_reclaim_info_direct_reclaim;
 	if(p_memory_info->scan_file_area_count_in_reclaim)
-		printk("writeonly_file_direct reclaim_pages_count:%d scan_file_area_count_in_reclaim:%d scan_zero_page_file_area_count_in_reclaim:%d scan_warm_file_area_count:%d scan_file_area_count_reclaim_fail:%d\n",p_memory_info->reclaim_pages_count,p_memory_info->scan_file_area_count_in_reclaim,p_memory_info->scan_zero_page_file_area_count_in_reclaim,p_memory_info->scan_warm_file_area_count,p_memory_info->scan_file_area_count_reclaim_fail);
+		printk("writeonly_file_direct reclaim_pages_count:%d scan_file_area_count_in_reclaim:%d scan_zero_page_file_area_count_in_reclaim:%d scan_warm_file_area_count:%d scan_file_area_count_dirty_or_other:%d\n",p_memory_info->reclaim_pages_count,p_memory_info->scan_file_area_count_in_reclaim,p_memory_info->scan_zero_page_file_area_count_in_reclaim,p_memory_info->scan_warm_file_area_count,p_memory_info->scan_file_area_count_dirty_or_other);
 
 	p_memory_info  = &p_memory_reclaim_info->memory_reclaim_info_warm_hot_list;
 	if(p_memory_info->scan_file_area_count_in_reclaim)
-		printk("warm_hot_list reclaim_pages_count:%d scan_file_area_count_in_reclaim:%d scan_zero_page_file_area_count_in_reclaim:%d scan_warm_file_area_count:%d scan_file_area_count_reclaim_fail:%d\n",p_memory_info->reclaim_pages_count,p_memory_info->scan_file_area_count_in_reclaim,p_memory_info->scan_zero_page_file_area_count_in_reclaim,p_memory_info->scan_warm_file_area_count,p_memory_info->scan_file_area_count_reclaim_fail);
+		printk("warm_hot_list reclaim_pages_count:%d scan_file_area_count_in_reclaim:%d scan_zero_page_file_area_count_in_reclaim:%d scan_warm_file_area_count:%d scan_file_area_count_dirty_or_other:%d\n",p_memory_info->reclaim_pages_count,p_memory_info->scan_file_area_count_in_reclaim,p_memory_info->scan_zero_page_file_area_count_in_reclaim,p_memory_info->scan_warm_file_area_count,p_memory_info->scan_file_area_count_dirty_or_other);
 
 
 	p_memory_info  = &p_memory_reclaim_info->memory_reclaim_info_hot_list;
 	if(p_memory_info->scan_file_area_count_in_reclaim)
-		printk("hot_list reclaim_pages_count:%d scan_file_area_count_in_reclaim:%d scan_zero_page_file_area_count_in_reclaim:%d scan_warm_file_area_count:%d scan_file_area_count_reclaim_fail:%d\n",p_memory_info->reclaim_pages_count,p_memory_info->scan_file_area_count_in_reclaim,p_memory_info->scan_zero_page_file_area_count_in_reclaim,p_memory_info->scan_warm_file_area_count,p_memory_info->scan_file_area_count_reclaim_fail);
+		printk("hot_list reclaim_pages_count:%d scan_file_area_count_in_reclaim:%d scan_zero_page_file_area_count_in_reclaim:%d scan_warm_file_area_count:%d scan_file_area_count_dirty_or_other:%d\n",p_memory_info->reclaim_pages_count,p_memory_info->scan_file_area_count_in_reclaim,p_memory_info->scan_zero_page_file_area_count_in_reclaim,p_memory_info->scan_warm_file_area_count,p_memory_info->scan_file_area_count_dirty_or_other);
 
 
 }
@@ -8220,6 +8869,7 @@ static noinline unsigned int file_stat_multi_level_warm_or_writeonly_list_file_a
 	/*if(p_hot_cold_file_global->memory_still_memrgency_after_reclaim >= 5) 新方案禁止修改scan_file_area_max
 		*scan_file_area_max = *scan_file_area_max << 1;*/
 
+	
 	/*每遍历一个file_stat都要先清理p_hot_cold_file_global->memory_reclaim_info*/
 	memset(&p_hot_cold_file_global->memory_reclaim_info,0,sizeof(struct memory_reclaim_info));
 	p_hot_cold_file_global->memory_reclaim_info.scan_file_area_max = *scan_file_area_max;
@@ -8233,6 +8883,12 @@ static noinline unsigned int file_stat_multi_level_warm_or_writeonly_list_file_a
 	if(get_file_stat_type(p_file_stat_base) == FILE_STAT_NORMAL)
 		is_global_file_stat = 0;
 	else if(file_stat_in_global_base(p_file_stat_base)){
+		/*完整遍历过file_area的mmap file_stat，会设置already_traversed标记，之后几分钟分钟内不再遍历这个file_stat的file_area。global file_stat单独在这里判断*/
+		if(file_stat_in_already_traversed_base(p_file_stat_base) && p_hot_cold_file_global->global_age - p_file_stat_base->recent_traverse_age < FILE_STAT_ALREADY_TRAVERSED_AGE_DX)
+			return scan_file_area_count;
+		else
+			clear_file_stat_in_already_traversed_base(p_file_stat_base);
+
 		is_global_file_stat = 1;
 		p_global_file_stat = container_of(p_file_stat,struct global_file_stat,file_stat);
 	}
@@ -8254,7 +8910,20 @@ static noinline unsigned int file_stat_multi_level_warm_or_writeonly_list_file_a
 	/* 内存紧张模式，不再按照常规模式，按照scan_file_area_max悠哉的遍历p_file_stat->traverse_warm_list_num编号指定的
 	 * file_stat的warm链表的file_area。而是按照memory_still_memrgency_after_reclaim的内存紧张等级，
 	 * 1:先直接遍历file_stat->writeonly_or_cold链表上的file_area并回收它的page，*/
-	if(!IS_MEMORY_ENOUGH(p_hot_cold_file_global) && is_original_max_zone_tiny(p_hot_cold_file_global)){
+	if(!IS_MEMORY_ENOUGH(p_hot_cold_file_global) && is_original_max_zone_tiny(p_hot_cold_file_global) && p_hot_cold_file_global->memory_still_memrgency_after_reclaim){
+
+		if(p_current_scan_file_stat_info->p_traverse_file_stat){
+			if(is_global_file_stat)
+				update_global_file_stat_next_multi_level_warm_or_writeonly_list(p_current_scan_file_stat_info,p_global_file_stat);
+			else
+				update_file_stat_next_multi_level_warm_or_writeonly_list(p_current_scan_file_stat_info);
+		}
+
+		/*设置traverse_list_num是无效状态*/
+		p_current_scan_file_stat_info->traverse_list_num = POS_MAX + 1;
+		/*内存紧张直接跳到memory_tiny_skip_scan_direct_recliam回收page，不再执行traverse_file_stat_multi_level_warm_list()扫描file_area*/
+		goto memory_tiny_skip_scan_direct_recliam;
+
 
                 /*放到最前边，update_file_stat_next_multi_level_warm_or_writeonly_list会用到*/
 		p_current_scan_file_stat_info->memory_zone_tiny = 1;
@@ -8684,10 +9353,14 @@ direct_recliam:
 		else
 			check_mmap_file_current_scan_file_stat_info_invalid(p_hot_cold_file_global,&p_current_scan_file_stat_info->p_traverse_file_stat->file_stat_base,p_current_scan_file_stat_info);
 
+		/*这里限定只有遍历file_stat->warm、writeonly、warm_cold等链表的file_area时，在get_file_area_age_mmap函数遇到mmap文件in_cache的file_area，才能list_move移动file_area*/
+		p_hot_cold_file_global->safe_list_move_file_area = 1;
 		/*遍历file_area，升级/降级 老化*/
 		scan_file_area_count = traverse_file_stat_multi_level_warm_list(p_hot_cold_file_global,p_file_stat,p_current_scan_file_stat_info,&scan_file_area_max_real,is_global_file_stat,is_cache_file,&mult_warm_list_age_dx);
+		p_hot_cold_file_global->safe_list_move_file_area = 0;
 	}
 
+memory_tiny_skip_scan_direct_recliam:
 	//if(scan_file_area_max_for_memory_reclaim){ scan_file_area_max_for_memory_reclaim可能是0
 
 		/*现在normal文件都支持refault page的file_area在add_folio()函数里把移动到file_stat->free链表尾，global file_stat也支持了，不仅只支持writeonly文件*/
@@ -9196,6 +9869,7 @@ static noinline unsigned int free_page_from_file_area(struct hot_cold_file_globa
 	//LIST_HEAD(file_area_have_mmap_page_head);
 	struct shrink_param shrink_param;
 
+	memset(&shrink_param,0,sizeof(struct shrink_param));
 	shrink_param.scan_file_area_max_for_memory_reclaim = -1;
 	shrink_param.file_area_real_free = NULL;
 	shrink_param.no_set_in_free_list = 1;
@@ -9973,7 +10647,7 @@ static unsigned int tiny_small_file_area_move_to_global_file_stat(struct hot_col
 	struct global_file_stat *p_global_file_stat = NULL;
 
 	/*tiny small文件page很少并且有一段时间没访问，直接转成global file_stat*/
-	if(p_file_stat_base->file_area_count < NORMAL_TEMP_FILE_AREA_COUNT_LEVEL && p_hot_cold_file_global->global_age - p_file_stat_base->recent_access_age > 10){
+	if(p_file_stat_base->file_area_count < NORMAL_TEMP_FILE_AREA_COUNT_LEVEL && p_hot_cold_file_global->global_age - p_file_stat_base->recent_access_age > 5){
 		printk("%s:file_stat:0x%llx 0x%x is_cache_file:%d direct move to global\n",__func__,(u64)p_file_stat_base,p_file_stat_base->file_stat_status,is_cache_file);
 		goto direct_move;
 	}
@@ -10367,6 +11041,7 @@ static unsigned int direct_recliam_file_stat_free_refault_hot_file_area(struct h
 	/*每次内存回收前先对free_pages_count清0*/
 	p_hot_cold_file_global->hot_cold_file_shrink_counter.free_pages_count = 0;
 
+	memset(&shrink_param,0,sizeof(struct shrink_param));
 	shrink_param.scan_file_area_max_for_memory_reclaim = -1;
 	shrink_param.file_area_real_free = &file_area_free_temp;
 	shrink_param.no_set_in_free_list = 1;
@@ -11071,6 +11746,28 @@ current_scan_file_stat_info_repeat:
 			goto next_file_stat;
 		}
 
+		/*完整遍历过file_area的mmap file_stat，会设置already_traversed标记，之后几分钟分钟内不再遍历这个file_stat的file_area*/
+		if(file_stat_in_already_traversed_base(p_file_stat_base) && p_hot_cold_file_global->global_age - p_file_stat_base->recent_traverse_age < FILE_STAT_ALREADY_TRAVERSED_AGE_DX){
+			if(FILE_STAT_NORMAL == file_type){
+				/* current_scan_file_stat_info_is_list_tail_entry是2表示上边发现原始current_scan_file_stat_info->p_traverse_file_stat
+				 * 的file_stat，不是global->temp链表尾的file_stat，这个file_stat还被iput()并发释放了。赋值1表示p_traverse_file_stat无效了*/
+				if(2 == current_scan_file_stat_info_is_list_tail_entry){
+					printk("%s already_traversed p_traverse_file_stat:0x%llx current_scan_file_stat_info_is_list_tail_entry:%d iput()\n",__func__,(u64)p_current_scan_file_stat_info->p_traverse_file_stat,current_scan_file_stat_info_is_list_tail_entry);
+					if(p_file_stat_base != p_file_stat_base_current_scan)
+						panic("1:%s already_traversed p_file_stat_base_current_scan:0x%llx != p_file_stat_base error:0x%llx\n",__func__,(u64)p_file_stat_base_current_scan,(u64)p_file_stat_base);
+					current_scan_file_stat_info_is_list_tail_entry = 1;
+				}
+				/* 到这里，p_file_stat_base 和 p_current_scan_file_stat_info->p_traverse_file_stat 必然是一体的，既然这个文件被释放了
+				 * 那就把p_current_scan_file_stat_info->p_traverse_file_stat = NULL，以及遍历过的file_area移动回file_stat->warm等链表*/
+				update_file_stat_next_multi_level_warm_or_writeonly_list(p_current_scan_file_stat_info);
+			}
+
+			goto next_file_stat;
+		}
+		else
+			clear_file_stat_in_already_traversed_base(p_file_stat_base);
+
+
 		if(p_file_stat_base->recent_traverse_age < p_hot_cold_file_global->global_age)
 			p_file_stat_base->recent_traverse_age = p_hot_cold_file_global->global_age;
 
@@ -11208,7 +11905,9 @@ current_scan_file_stat_info_repeat:
 			scan_file_area_count += get_file_area_from_file_stat_list_common(p_hot_cold_file_global,p_file_stat_base,&scan_file_area_max,file_stat_list_type,file_type,is_cache_file,p_current_scan_file_stat_info);
 			/*如果遍历过的file_stat的warm链表上的file_area被遍历完成了，p_file_stat->traverse_warm_list_num就会更新，file_stat_warm_or_writeonly_file_area_check_ok是1，否则0*/
 			if(FILE_STAT_NORMAL == file_type){
-				file_stat_warm_or_writeonly_file_area_check_ok = file_stat_traverse_warm_list_num != p_file_stat->traverse_warm_list_num;
+				/*如果p_file_stat->traverse_warm_list_num是POS_MAX + 1，说明此时内存紧张直接回收内存了，不再像空闲状态那样执行traverse_file_stat_multi_level_warm_list()扫描file_area了。因此此时当前函数每次都要扫描新的file_stat*/
+				file_stat_warm_or_writeonly_file_area_check_ok = (POS_MAX + 1 == p_file_stat->traverse_warm_list_num) ? 1:(file_stat_traverse_warm_list_num != p_file_stat->traverse_warm_list_num);
+
 				if(2 == current_scan_file_stat_info_is_list_tail_entry){
 					CURRENT_SCAN_FILE_STAT_INFO_PRINT("%s p_traverse_file_stat:0x%llx current_scan_file_stat_info_is_list_tail_entry:%d file_stat_warm_or_writeonly_file_area_check_ok:%d scan_file_area_count:%d scan_file_area_max:%d scan_file_stat_count:%d scan_file_stat_max:%d memory_pressure_level:%d\n",__func__,(u64)p_current_scan_file_stat_info->p_traverse_file_stat,current_scan_file_stat_info_is_list_tail_entry,file_stat_warm_or_writeonly_file_area_check_ok,scan_file_area_count,scan_file_area_max,scan_file_stat_count,scan_file_stat_max,p_hot_cold_file_global->memory_pressure_level);
 
@@ -11542,6 +12241,7 @@ static void reduce_scan_file_area_max(struct memory_reclaim_param *p_memory_recl
 		p_memory_reclaim_param->scan_global_file_stat_file_area_max = (64 << file_area_count_factor);
 	}
 }
+#if 0
 static void memory_reclaim_param_solve(struct hot_cold_file_global *p_hot_cold_file_global,struct memory_reclaim_param *p_memory_reclaim_param,char is_cache_file)
 {
 	if(is_cache_file){
@@ -11810,7 +12510,276 @@ static void memory_reclaim_param_solve(struct hot_cold_file_global *p_hot_cold_f
 		}
 	}
 }
+#else
+static void memory_reclaim_param_solve(struct hot_cold_file_global *p_hot_cold_file_global,struct memory_reclaim_param *p_memory_reclaim_param,char is_cache_file)
+{
+	if(is_cache_file){
+		switch(p_hot_cold_file_global->memory_pressure_level){
+			/*内存非常紧缺*/
+			case MEMORY_EMERGENCY_RECLAIM:
+				p_memory_reclaim_param->scan_tiny_small_file_stat_max  = -1;
+				p_memory_reclaim_param->scan_small_file_stat_max  = -1;
+				p_memory_reclaim_param->scan_temp_file_stat_max   = 128;
+				p_memory_reclaim_param->scan_middle_file_stat_max = 128;
+				p_memory_reclaim_param->scan_large_file_stat_max  = 128;
+				p_memory_reclaim_param->scan_writeonly_file_stat_max  = 4096;
 
+				/*刚开机的一段时间，不限制scan file_area个数，足够把tiny small文件转成normal文件*/
+				if(p_hot_cold_file_global->global_age < 30)
+					p_memory_reclaim_param->scan_tiny_small_file_area_max  = -1;
+				else
+					p_memory_reclaim_param->scan_tiny_small_file_area_max  = -1;
+
+				p_memory_reclaim_param->scan_small_file_area_max  = 512 + 256;
+				/* 为什么要把temp、middle、large scan_file_area个数调到5120这么大？因为实际调试发现，有些writeonly文件，
+				 * nrpages有上千个，但是这些file_stat都在global temp链表头，长时间无法被遍历到而移动到global writeonly
+				 * 文件，无法被尽快内存回收，导致kswapd频繁内存回收而导致refault偏大。但是测试发现，新的问题又来了，
+				 * 异步内存回收线程因为scan_temp_file_area_max调大到5120，大量内存回收，kswapd一个page都没回收，也就
+				 * 一个refault page都没有。但是异步内存回收因为大量内存回收page，热fault page就大大加大了。毕竟，只要
+				 * 内存回收就有概率发生refault。内核原生的惰性内存回收方案，只要不内存回收就不会refault。并且write page
+				 * 只留存于inactive lru链表，即便频繁访问也不移动到active lru链表。而read page访问一次只会移动到
+				 * inacitve lru链表，访问两次才会移动到active lru链表。用rocky9.2原生内核mysql 低内存压测时，
+				 * refault page稳定在2k~5k，并不多，异步内存回收refaut page会波动到1w，为什么？因为mysql压测优先回收
+				 * inactive lru链表上的write page，这些page不会产生refualt。但是，inactive lru链表或多或少都有
+				 * read page。这些read page也会被kswapd内存回收，再被访问就会refault，这也是kswapd内存回收发生
+				 * refault的根因。内存回收
+				 * 1：没有哪种内存回收方案时完美的，只要内存回收就有refault的概率，回收的page越多，refault概率越大
+				 * 2：内存回收要优先回收writeonly的文件的文件页page。必须要想办法在几千个文件file_stat中快速遍历到
+				 * writeonly的文件，尤其是文件页page很多的writeonly文件。具体措施
+				 *  2.1 弄一个glboal writeonly链表，writeonly文件都移动上去，内存回收先遍历这个链表上的文件
+				 *  2.2 tiny small或small文件因文件页个数超过阈值而移动到global temp、middel、large链表时，
+				 *  writeonly文件移动到global temp、middel、large链表尾，read文件移动到链表头，这样可以优先
+				 *  被异步内存回收线程遍历到writeonly文件，而加快回收writeonly文件
+				 * 3：内存回收要优先回收read 文件的writeonly文件页
+				 *
+				 * 那是不是还要保持scan_temp_file_area_max 5120这么大呢？这么大必然会扫描到很多read文件，从而回收read文件的
+				 * 文件页，加大了refault的概率。可以这样调节：read文件设置scan_file_area_max上限，比如256，避免遍历太多file_area。
+				 * 但是， get_file_area_from_file_stat_list中还会检测scan_file_area > max 就会结束遍历文件
+				 *
+				 * */
+				/*内存紧张模式不再限制扫描的file_area个数了，怕因某个文件的file_area太多导致scan_file_area大于max而提前退出，导致无法扫描到后边的真正有page的的文件的file_area*/
+				p_memory_reclaim_param->scan_temp_file_area_max   = 1024;
+				//p_memory_reclaim_param->scan_temp_file_area_max   = 2560;
+				p_memory_reclaim_param->scan_middle_file_area_max = 1024;
+				p_memory_reclaim_param->scan_large_file_area_max  = 1024;
+				p_memory_reclaim_param->scan_writeonly_file_area_max  = -1;
+
+				p_memory_reclaim_param->scan_hot_file_area_max = 512;
+				p_memory_reclaim_param->scan_global_file_area_max_for_memory_reclaim = 1024;
+				p_memory_reclaim_param->scan_global_file_stat_file_area_max = 512;
+				break;
+				/*内存紧缺*/
+			case MEMORY_PRESSURE_RECLAIM:
+				p_memory_reclaim_param->scan_tiny_small_file_stat_max = -1;
+				p_memory_reclaim_param->scan_small_file_stat_max  = -1;
+				p_memory_reclaim_param->scan_temp_file_stat_max   = 64;
+				p_memory_reclaim_param->scan_middle_file_stat_max = 64;
+				p_memory_reclaim_param->scan_large_file_stat_max  = 64;
+				p_memory_reclaim_param->scan_writeonly_file_stat_max  = -1;
+
+				/*刚开机的一段时间，不限制scan file_area个数，足够把tiny small文件转成normal文件*/
+				if(p_hot_cold_file_global->global_age < 30)
+					p_memory_reclaim_param->scan_tiny_small_file_area_max  = -1;
+				else
+					p_memory_reclaim_param->scan_tiny_small_file_area_max  = -1;
+
+				p_memory_reclaim_param->scan_small_file_area_max  = 256;
+				p_memory_reclaim_param->scan_temp_file_area_max   = 512;
+				p_memory_reclaim_param->scan_middle_file_area_max = 512;
+				p_memory_reclaim_param->scan_large_file_area_max  = 512;
+				p_memory_reclaim_param->scan_writeonly_file_area_max  = -1;
+
+				p_memory_reclaim_param->scan_hot_file_area_max = 256;
+				p_memory_reclaim_param->scan_global_file_area_max_for_memory_reclaim = 512;
+				p_memory_reclaim_param->scan_global_file_stat_file_area_max = 256 + 128;
+				break;
+				/*内存碎片有点多，或者前后两个周期分配的内存数太多*/		
+			case MEMORY_LITTLE_RECLAIM:
+				p_memory_reclaim_param->scan_tiny_small_file_stat_max  = 1024;
+				p_memory_reclaim_param->scan_small_file_stat_max  = 32;
+				p_memory_reclaim_param->scan_temp_file_stat_max   = 32;
+				p_memory_reclaim_param->scan_middle_file_stat_max = 32;
+				p_memory_reclaim_param->scan_large_file_stat_max  = 32;
+				p_memory_reclaim_param->scan_writeonly_file_stat_max  = 32;
+
+				/*刚开机的一段时间，不限制scan file_area个数，足够把tiny small文件转成normal文件*/
+				if(p_hot_cold_file_global->global_age < 30){
+					p_memory_reclaim_param->scan_tiny_small_file_area_max  = -1;
+					p_memory_reclaim_param->scan_small_file_area_max  = -1;
+					p_memory_reclaim_param->scan_temp_file_area_max   = 128;
+					p_memory_reclaim_param->scan_middle_file_area_max = 128;
+					p_memory_reclaim_param->scan_large_file_area_max  = 128;
+					p_memory_reclaim_param->scan_global_file_stat_file_area_max = 128;
+				}
+				else{
+					p_memory_reclaim_param->scan_tiny_small_file_area_max  = 512;
+					p_memory_reclaim_param->scan_small_file_area_max  = 512;
+					p_memory_reclaim_param->scan_temp_file_area_max   = 128;
+					p_memory_reclaim_param->scan_middle_file_area_max = 128;
+					p_memory_reclaim_param->scan_large_file_area_max  = 128;
+					p_memory_reclaim_param->scan_global_file_stat_file_area_max = 128;
+
+				}
+				p_memory_reclaim_param->scan_writeonly_file_area_max  = 128;
+				p_memory_reclaim_param->scan_hot_file_area_max  = 128;
+				p_memory_reclaim_param->scan_global_file_area_max_for_memory_reclaim = 128;
+				break;
+
+				/*一般情况*/
+			default:
+				/*设置大点是为了尽量多扫描so、可执行文件这种原本是mmap的文件但最初被判定为cache文件*/
+				p_memory_reclaim_param->scan_tiny_small_file_stat_max  = 1024;
+				p_memory_reclaim_param->scan_small_file_stat_max  = 32;
+				p_memory_reclaim_param->scan_temp_file_stat_max   = 32;
+				p_memory_reclaim_param->scan_middle_file_stat_max = 16;
+				p_memory_reclaim_param->scan_large_file_stat_max  = 8;
+				p_memory_reclaim_param->scan_writeonly_file_stat_max  = 8;
+
+				/*刚开机的一段时间，不限制scan file_area个数，足够把tiny small文件转成normal文件*/
+				if(p_hot_cold_file_global->global_age < 30){
+					p_memory_reclaim_param->scan_tiny_small_file_area_max  = -1;
+					p_memory_reclaim_param->scan_small_file_area_max  = -1;
+					p_memory_reclaim_param->scan_temp_file_area_max   = 64;
+					p_memory_reclaim_param->scan_middle_file_area_max = 64;
+					p_memory_reclaim_param->scan_large_file_area_max  = 64;
+					p_memory_reclaim_param->scan_global_file_stat_file_area_max = 64;
+				}
+				else{
+					p_memory_reclaim_param->scan_tiny_small_file_area_max  = 512;
+					p_memory_reclaim_param->scan_small_file_area_max  = 128;
+					p_memory_reclaim_param->scan_temp_file_area_max   = 64;
+					/* 目前遇到一个问题，在内存空闲时，middle或large文件，一次只扫描64个file_area，导致始终只扫描到global middle/large链表尾
+					 * 的file_stat，因此这种file_stat的file_area很多，扫一个文件就扫够了。导致扫描不到其他file_stat，而其他file_stat又有大量
+					 * 的空闲file_area确无法参与内存回收。注意，在global middle/large只有两个file_stat时遇到这种情况??????????????????????*/
+					p_memory_reclaim_param->scan_middle_file_area_max = 64;
+					p_memory_reclaim_param->scan_large_file_area_max  = 64;
+					p_memory_reclaim_param->scan_global_file_stat_file_area_max = 128;
+				}
+				p_memory_reclaim_param->scan_writeonly_file_area_max  = 64;
+
+				p_memory_reclaim_param->scan_hot_file_area_max  = 64;
+				p_memory_reclaim_param->scan_global_file_area_max_for_memory_reclaim = 64;
+
+				break;
+		}
+	}else{
+		switch(p_hot_cold_file_global->memory_pressure_level){
+			/*内存非常紧缺*/
+			case MEMORY_EMERGENCY_RECLAIM:
+				p_memory_reclaim_param->scan_tiny_small_file_stat_max  = -1;
+				p_memory_reclaim_param->scan_small_file_stat_max  = -1;
+				p_memory_reclaim_param->scan_temp_file_stat_max   = 128;
+				p_memory_reclaim_param->scan_middle_file_stat_max = 128;
+				p_memory_reclaim_param->scan_large_file_stat_max  = 128;
+
+				/*刚开机的一段时间，不限制scan file_area个数，足够把tiny small文件转成normal文件*/
+				if(p_hot_cold_file_global->global_age < 30)
+					p_memory_reclaim_param->scan_tiny_small_file_area_max  = -1;
+				else
+					p_memory_reclaim_param->scan_tiny_small_file_area_max  = 1024 + 256;
+
+				p_memory_reclaim_param->scan_small_file_area_max  = 512*2;
+				p_memory_reclaim_param->scan_temp_file_area_max   = 512;
+				p_memory_reclaim_param->scan_middle_file_area_max = 512;
+				p_memory_reclaim_param->scan_large_file_area_max  = 512;
+
+				p_memory_reclaim_param->scan_hot_file_area_max = 512;
+				p_memory_reclaim_param->mapcount_file_area_max = 64;
+				p_memory_reclaim_param->scan_global_file_area_max_for_memory_reclaim = 1024;
+				p_memory_reclaim_param->scan_global_file_stat_file_area_max = 1024;
+				break;
+				/*内存紧缺*/
+			case MEMORY_PRESSURE_RECLAIM:
+				p_memory_reclaim_param->scan_tiny_small_file_stat_max  = -1;
+				p_memory_reclaim_param->scan_small_file_stat_max  = -1;
+				p_memory_reclaim_param->scan_temp_file_stat_max   = 64;
+				p_memory_reclaim_param->scan_middle_file_stat_max = 64;
+				p_memory_reclaim_param->scan_large_file_stat_max  = 64;
+
+				/*刚开机的一段时间，不限制scan file_area个数，足够把tiny small文件转成normal文件*/
+				if(p_hot_cold_file_global->global_age < 30)
+					p_memory_reclaim_param->scan_tiny_small_file_area_max  = -1;
+				else
+					p_memory_reclaim_param->scan_tiny_small_file_area_max  = 512;
+
+				p_memory_reclaim_param->scan_small_file_area_max  = 512*2;
+				p_memory_reclaim_param->scan_temp_file_area_max   = 256;
+				p_memory_reclaim_param->scan_middle_file_area_max = 256;
+				p_memory_reclaim_param->scan_large_file_area_max  = 256;
+
+				p_memory_reclaim_param->scan_hot_file_area_max = 256;
+				p_memory_reclaim_param->mapcount_file_area_max = 64;
+				p_memory_reclaim_param->scan_global_file_area_max_for_memory_reclaim = 512;
+				p_memory_reclaim_param->scan_global_file_stat_file_area_max = 512;
+				break;
+				/*内存碎片有点多，或者前后两个周期分配的内存数太多*/		
+			case MEMORY_LITTLE_RECLAIM:
+				p_memory_reclaim_param->scan_tiny_small_file_stat_max  = 512;
+				p_memory_reclaim_param->scan_small_file_stat_max  = 32;
+				p_memory_reclaim_param->scan_temp_file_stat_max   = 32;
+				p_memory_reclaim_param->scan_middle_file_stat_max = 32;
+				p_memory_reclaim_param->scan_large_file_stat_max  = 32;
+
+				/*刚开机的一段时间，不限制scan file_area个数，足够把tiny small文件转成normal文件*/
+				if(p_hot_cold_file_global->global_age < 30){
+					p_memory_reclaim_param->scan_tiny_small_file_area_max  = -1;
+					p_memory_reclaim_param->scan_small_file_area_max  = -1;
+					p_memory_reclaim_param->scan_temp_file_area_max   = 128;
+					p_memory_reclaim_param->scan_middle_file_area_max = 128;
+					p_memory_reclaim_param->scan_large_file_area_max  = 128;
+					p_memory_reclaim_param->scan_global_file_stat_file_area_max = 128;
+				}
+				else{
+					p_memory_reclaim_param->scan_tiny_small_file_area_max  = 512;
+					p_memory_reclaim_param->scan_small_file_area_max  = 512;
+					p_memory_reclaim_param->scan_temp_file_area_max   = 128;
+					p_memory_reclaim_param->scan_middle_file_area_max = 128;
+					p_memory_reclaim_param->scan_large_file_area_max  = 128;
+					p_memory_reclaim_param->scan_global_file_stat_file_area_max = 128;
+				}
+				
+				p_memory_reclaim_param->scan_hot_file_area_max  = 128;
+				p_memory_reclaim_param->mapcount_file_area_max = 64;
+				p_memory_reclaim_param->scan_global_file_area_max_for_memory_reclaim = 128;
+				break;
+
+				/*一般情况*/
+			default:
+				/*设置大点是为了尽量多扫描so、可执行文件这种原本是mmap的文件但最初被判定为cache文件*/
+				p_memory_reclaim_param->scan_tiny_small_file_stat_max  = 512;
+				p_memory_reclaim_param->scan_small_file_stat_max  = 32;
+				p_memory_reclaim_param->scan_temp_file_stat_max   = 32;
+				p_memory_reclaim_param->scan_middle_file_stat_max = 16;
+				p_memory_reclaim_param->scan_large_file_stat_max  = 8;
+                                
+				/* 刚开机的一段时间，不限制scan file_area个数，足够把tiny small文件转成normal文件。也要保证把temp、middle、large
+				 * 文件的所有file_area扫描一遍，把热file_area移动到更热一级的warm链表*/
+				if(p_hot_cold_file_global->global_age < 30){
+					p_memory_reclaim_param->scan_tiny_small_file_area_max  = -1;
+					p_memory_reclaim_param->scan_small_file_area_max  = -1;
+					p_memory_reclaim_param->scan_temp_file_area_max   = 64;
+					p_memory_reclaim_param->scan_middle_file_area_max = 64;
+					p_memory_reclaim_param->scan_large_file_area_max  = 64;
+					p_memory_reclaim_param->scan_global_file_stat_file_area_max = 64;
+				}
+				else{
+					p_memory_reclaim_param->scan_tiny_small_file_area_max  = 256;
+					p_memory_reclaim_param->scan_small_file_area_max  = 128;
+					p_memory_reclaim_param->scan_temp_file_area_max   = 64;
+					p_memory_reclaim_param->scan_middle_file_area_max = 64;
+					p_memory_reclaim_param->scan_large_file_area_max  = 64;
+					p_memory_reclaim_param->scan_global_file_stat_file_area_max = 64;
+				}
+
+				p_memory_reclaim_param->scan_hot_file_area_max  = 64;
+				p_memory_reclaim_param->mapcount_file_area_max = 32;
+				p_memory_reclaim_param->scan_global_file_area_max_for_memory_reclaim = 64;
+				break;
+		}
+	}
+}
+
+#endif
 static void deleted_file_stat_solve(struct hot_cold_file_global *p_hot_cold_file_global,struct list_head *file_stat_delete_head,unsigned int scan_file_area_max,unsigned char file_type,char is_cache_file)
 { 
 	unsigned int del_file_stat_count = 0,del_file_area_count = 0,del_file_area_count_temp = 0;
@@ -12512,7 +13481,7 @@ int hot_cold_file_thread(void *p){
 		/*test_file_area_pte_look_around(0);
 		continue;*/
 
-		if(test_bit(MEMORY_IN_RECLAIM, &async_memory_reclaim_status)){
+		if(test_bit(MEMORY_IN_RECLAIM, &async_memory_reclaim_status) || test_bit(MEMORY_TINY_ASYNC_THREAD_MUST_SLEEP, &async_memory_reclaim_status)){
 			continue;
 		}
 
@@ -12750,10 +13719,18 @@ direct_reclaim:
 		}else{
 			p_hot_cold_file_global->memory_still_memrgency_after_reclaim ++;
 			/*memory_still_memrgency_after_reclaim太大，说明很难回收到page了，先休眠一段时间*/
-			if(p_hot_cold_file_global->memory_still_memrgency_after_reclaim > 16)
-				msleep(100);
+			if(p_hot_cold_file_global->memory_still_memrgency_after_reclaim >= 2){
+				set_bit(MEMORY_TINY_ASYNC_THREAD_MUST_SLEEP, &async_memory_reclaim_status);
+				msleep(1000);
+				clear_bit(MEMORY_TINY_ASYNC_THREAD_MUST_SLEEP, &async_memory_reclaim_status);
+			}
 
-			goto direct_reclaim;
+			memory_pressure_level = check_memory_reclaim_necessary(p_hot_cold_file_global,3);
+			p_hot_cold_file_global->memory_pressure_level = memory_pressure_level;
+			if(IS_MEMORY_ENOUGH(p_hot_cold_file_global)){
+				p_hot_cold_file_global->memory_still_memrgency_after_reclaim = 0;
+			}else
+				goto direct_reclaim;
 		}
 	}
 
