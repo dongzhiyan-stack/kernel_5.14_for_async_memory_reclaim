@@ -65,7 +65,8 @@ char full_file_name_for_normal_file[FULL_FILE_NAME_BUF_LEN];
 //u32 used_buf_len = FULL_FILE_NAME_BUF_LEN;
 u32 small_refault_sum;
 u32 used_buf_len_for_global_file,used_buf_len_for_normal_file;
-
+extern unsigned int async_thread_check_mglru_folio_workingset;
+extern unsigned int mgrlu_check_async_thread_max_tier;
 //char real_file_name_for_normal_file[FULL_FILE_NAME_BUF_LEN];
 //u32 real_used_buf_len_for_normal_file;
 
@@ -151,6 +152,36 @@ static const struct proc_ops  print_iput_file_refault_info_fops = {
 	.proc_read		= seq_read,
 	.proc_lseek     = seq_lseek,
 	.proc_release	= single_release,
+};
+// mmap_page_old_age_dx
+static int  mmap_page_old_age_dx_show(struct seq_file *m, void *v)
+{
+	seq_printf(m, "%d\n", hot_cold_file_global_info.mmap_page_old_age_dx);
+	return 0;
+}
+static int  mmap_page_old_age_dx_open(struct inode *inode, struct file *file)
+{
+	return single_open(file,  mmap_page_old_age_dx_show, NULL);
+}
+static ssize_t  mmap_page_old_age_dx_write(struct file *file,
+				const char __user *buffer, size_t count, loff_t *ppos)
+{
+	int rc;
+	unsigned int val;
+	rc = kstrtouint_from_user(buffer, count, 10,&val);
+	if (rc)
+		return rc;
+
+	hot_cold_file_global_info.mmap_page_old_age_dx = val;
+
+	return count;
+}
+static const struct proc_ops  mmap_page_old_age_dx_fops = {
+	.proc_open		=  mmap_page_old_age_dx_open,
+	.proc_read		= seq_read,
+	.proc_lseek     = seq_lseek,
+	.proc_release	= single_release,
+	.proc_write		=  mmap_page_old_age_dx_write,
 };
 
 // enable_low_cpu_consumption
@@ -1592,10 +1623,10 @@ int get_full_file_name_no_lock(struct address_space *mapping,char *full_file_nam
 	int count = 0;
 	u32 one_file_name_len = 0;
 	int len;
-
+#if 0
 	if(!IS_SUPPORT_FILE_AREA_READ_WRITE(mapping))
 		panic("%s mapping:0x%llx not valid\n",__func__,(u64)mapping);
-
+#endif
 	//memset(buf_tmp,0,BUF_TMP_LEN);
 	/*rcu_read_lock保证遍历dentry及其父dentry时，dentry结构体无法被真正释放掉*/
 	rcu_read_lock();
@@ -1932,7 +1963,7 @@ static int print_one_list_file_stat(struct hot_cold_file_global *p_hot_cold_file
 	unsigned int reclaim_page_print_level = p_hot_cold_file_global->reclaim_page_print_level;
 	unsigned int refault_page_print_level = p_hot_cold_file_global->refault_page_print_level;
 	int file_area_hot_count;
-	char access_process_name[TASK_COMM_LEN];
+	//char access_process_name[TASK_COMM_LEN];
 
 	//printk("print_one_list_file_stat file_stat_in_list_type:%d file_type:%d\n",file_stat_in_list_type,file_type);
 	/* 如果在遍历file_stat过程，p_file_stat和它在链表的下一个file_stat即p_file_stat_temp都被iput释放了，
@@ -2015,8 +2046,8 @@ static int print_one_list_file_stat(struct hot_cold_file_global *p_hot_cold_file
 					get_file_name_buf(file_name_path,p_file_stat_base);
 					all_pages += p_file_stat_base->mapping->nrpages;
 					
-					memset(access_process_name,0,sizeof(&access_process_name));
-					strncpy(access_process_name,p_file_stat_base->access_process_name,TASK_COMM_LEN - 1);
+					//memset(access_process_name,0,sizeof(&access_process_name));
+					//strncpy(access_process_name,p_file_stat_base->access_process_name,TASK_COMM_LEN - 1);
 
 					if(FILE_STAT_NORMAL == file_type){
 						struct file_stat *p_file_stat = container_of(p_file_stat_base,struct file_stat,file_stat_base);
@@ -2044,7 +2075,7 @@ static int print_one_list_file_stat(struct hot_cold_file_global *p_hot_cold_file
 					smp_wmb();
 					//p_file_stat_base->refault_page_count_last = p_file_stat_base->refault_page_count;
 					if(is_proc_print){
-						seq_printf(m,"stat:0x%llx status:0x%x max_age:%d access_process_name:%s traverse_age:%d file_areas:%d nrpages:%ld refault_pages:%d refault_pages_kswapd:%d reclaim_pages:%d mmap:%d write:%d file_area_hot_count:%d %s\n",(u64)p_file_stat_base,p_file_stat_base->file_stat_status,p_file_stat_base->recent_access_age,access_process_name,p_file_stat_base->recent_traverse_age,p_file_stat_base->file_area_count,p_file_stat_base->mapping->nrpages,p_file_stat_base->refault_page_count,p_file_stat_base->refault_page_count_last,reclaim_pages,mapping_mapped(p_file_stat_base->mapping),file_stat_in_writeonly_base(p_file_stat_base),file_area_hot_count,file_name_path);
+						seq_printf(m,"stat:0x%llx status:0x%x max_age:%d traverse_age:%d file_areas:%d nrpages:%ld refault_pages:%d refault_pages_kswapd:%d reclaim_pages:%d mmap:%d write:%d file_area_hot_count:%d %s\n",(u64)p_file_stat_base,p_file_stat_base->file_stat_status,p_file_stat_base->recent_access_age,p_file_stat_base->recent_traverse_age,p_file_stat_base->file_area_count,p_file_stat_base->mapping->nrpages,p_file_stat_base->refault_page_count,p_file_stat_base->refault_page_count_last,reclaim_pages,mapping_mapped(p_file_stat_base->mapping),file_stat_in_writeonly_base(p_file_stat_base),file_area_hot_count,file_name_path);
 						//seq_printf(m,"stat:0x%llx status:0x%x max_age:%d traverse_age:%d file_areas:%d nrpages:%ld refault_pages:%d %d refault_pages_dx:%d reclaim_pages:%d mmap:%d %s\n",(u64)p_file_stat_base,p_file_stat_base->file_stat_status,p_file_stat_base->recent_access_age,p_file_stat_base->recent_traverse_age,p_file_stat_base->file_area_count,p_file_stat_base->mapping->nrpages,p_file_stat_base->refault_page_count,p_file_stat_base->refault_page_count_last,refault_page_dx,reclaim_pages,mapping_mapped(p_file_stat_base->mapping),file_name_path);
 						/*如果上边的seq_printf()打印file_stat数据时，seq_file->buf满了，不能再容纳打印数据，m->count和m->size相等，此时直接return -1，中断打印file_stat信息*/
 						if(m->count == m->size){
@@ -2232,7 +2263,7 @@ noinline void printk_shrink_param(struct hot_cold_file_global *p_hot_cold_file_g
 	if(is_proc_print){
 
 		seq_printf(m,"\n\n********cache file********\n");
-		seq_printf(m,"global_cache file_area_count:%d reclaim_pages:%d nrpages:%d refault_pages:%d refault_pages_kswapd:%d reclaim_pages tiny_small:%d small:%d temp:%d middle:%d large:%d writeonly:%d global:%d scan_cold_file_area_count_from_temp:%d scan_read_file_area_count_from_temp:%d scan_ahead_file_area_count_from_temp:%d scan_cold_file_area_count_from_warm:%d scan_read_file_area_count_from_warm:%d scan_ahead_file_area_count_from_warm:%d scan_file_area_count_from_warm:%d scan_cold_file_area_count_from_mmap_file:%d file_area_hot_to_warm_from_hot_file:%d free_pages_from_mmap_file:%d cache_file_stat_get_file_area_fail_count:%d mmap_file_stat_get_file_area_from_cache_count:%d\n",p_hot_cold_file_global->global_file_stat.file_stat.file_stat_base.file_area_count,p_hot_cold_file_global->global_file_stat.file_stat.reclaim_pages,p_hot_cold_file_global->global_file_stat.nr_pages,p_hot_cold_file_global->global_file_stat.file_stat.file_stat_base.refault_page_count,p_hot_cold_file_global->global_file_stat.file_stat.file_stat_base.refault_page_count_last,rp->tiny_small_file_stat_reclaim_pages,rp->small_file_stat_reclaim_pages,rp->temp_file_stat_reclaim_pages,rp->middle_file_stat_reclaim_pages,rp->large_file_stat_reclaim_pages,rp->writeonly_file_stat_reclaim_pages,rp->global_file_stat_reclaim_pages,p->scan_cold_file_area_count_from_temp,p->scan_read_file_area_count_from_temp,p->scan_ahead_file_area_count_from_temp,p->scan_cold_file_area_count_from_warm,p->scan_read_file_area_count_from_warm,p->scan_ahead_file_area_count_from_warm,p->scan_file_area_count_from_warm,p->scan_cold_file_area_count_from_mmap_file,p->file_area_hot_to_warm_from_hot_file,p->free_pages_from_mmap_file,p->cache_file_stat_get_file_area_fail_count,p->mmap_file_stat_get_file_area_from_cache_count);
+		seq_printf(m,"global_cache file_area_count:%d reclaim_pages:%d nrpages:%dM refault_pages:%d refault_pages_kswapd:%d reclaim_pages tiny_small:%d small:%d temp:%d middle:%d large:%d writeonly:%d global:%d scan_cold_file_area_count_from_temp:%d scan_read_file_area_count_from_temp:%d scan_ahead_file_area_count_from_temp:%d scan_cold_file_area_count_from_warm:%d scan_read_file_area_count_from_warm:%d scan_ahead_file_area_count_from_warm:%d scan_file_area_count_from_warm:%d scan_cold_file_area_count_from_mmap_file:%d file_area_hot_to_warm_from_hot_file:%d free_pages_from_mmap_file:%d cache_file_stat_get_file_area_fail_count:%d mmap_file_stat_get_file_area_from_cache_count:%d\n",p_hot_cold_file_global->global_file_stat.file_stat.file_stat_base.file_area_count,p_hot_cold_file_global->global_file_stat.file_stat.reclaim_pages,p_hot_cold_file_global->global_file_stat.nr_pages/256,p_hot_cold_file_global->global_file_stat.file_stat.file_stat_base.refault_page_count,p_hot_cold_file_global->global_file_stat.file_stat.file_stat_base.refault_page_count_last,rp->tiny_small_file_stat_reclaim_pages,rp->small_file_stat_reclaim_pages,rp->temp_file_stat_reclaim_pages,rp->middle_file_stat_reclaim_pages,rp->large_file_stat_reclaim_pages,rp->writeonly_file_stat_reclaim_pages,rp->global_file_stat_reclaim_pages,p->scan_cold_file_area_count_from_temp,p->scan_read_file_area_count_from_temp,p->scan_ahead_file_area_count_from_temp,p->scan_cold_file_area_count_from_warm,p->scan_read_file_area_count_from_warm,p->scan_ahead_file_area_count_from_warm,p->scan_file_area_count_from_warm,p->scan_cold_file_area_count_from_mmap_file,p->file_area_hot_to_warm_from_hot_file,p->free_pages_from_mmap_file,p->cache_file_stat_get_file_area_fail_count,p->mmap_file_stat_get_file_area_from_cache_count);
 
 		seq_printf(m,"global_cache/mmap_file_stat refault page\n");
                 print_refault_pages_of_global_file_stat_free_list_file_area(m,is_proc_print);
@@ -2245,7 +2276,7 @@ noinline void printk_shrink_param(struct hot_cold_file_global *p_hot_cold_file_g
 
 		seq_printf(m,"\nfile_area_hot_to_warm_list_count:%d del_file_stat_count:%d del_file_area_count:%d writeback_count:%d dirty_count:%d scan_mapcount_file_area_count:%d scan_hot_file_area_count:%d free_pages_from_cache_file:%d mapcount_to_warm_file_area_count:%d hot_to_warm_file_area_count:%d check_refault_file_area_count:%d free_file_area_count:%d temp_to_temp_head_file_area_count:%d scan_file_area_count_file_move_from_cache:%d mapcount_to_temp_file_area_count_from_mapcount_file:%d hot_to_temp_file_area_count_from_hot_file:%d\n",mp->file_area_hot_to_warm_list_count,mp->del_file_stat_count,mp->del_file_area_count,mp->writeback_count,mp->dirty_count,mp->scan_mapcount_file_area_count,mp->scan_hot_file_area_count,mp->free_pages_from_cache_file,mp->mapcount_to_warm_file_area_count,mp->hot_to_warm_file_area_count,mp->check_refault_file_area_count,mp->free_file_area_count,mp->temp_to_temp_head_file_area_count,mp->scan_file_area_count_file_move_from_cache,mp->mapcount_to_temp_file_area_count_from_mapcount_file,mp->hot_to_temp_file_area_count_from_hot_file);
 #else*/
-		seq_printf(m,"global_mmap file_area_count:%d reclaim_pages:%d nrpages:%d refault_pages:%d refault_pages_kswapd:%d reclaim_pages_from tiny_small:%d small:%d temp:%d middle:%d large:%d writeonly:%d global:%d scan_cold_file_area_count_from_temp:%d scan_read_file_area_count_from_temp:%d scan_ahead_file_area_count_from_temp:%d scan_cold_file_area_count_from_warm:%d scan_read_file_area_count_from_warm:%d scan_ahead_file_area_count_from_warm:%d scan_file_area_count_from_warm:%d scan_cold_file_area_count_from_mmap_file:%d file_area_hot_to_warm_from_hot_file:%d cache_file_stat_get_file_area_fail_count:%d mmap_file_stat_get_file_area_from_cache_count:%d\n",p_hot_cold_file_global->global_mmap_file_stat.file_stat.file_stat_base.file_area_count,p_hot_cold_file_global->global_mmap_file_stat.file_stat.reclaim_pages,p_hot_cold_file_global->global_mmap_file_stat.nr_pages,p_hot_cold_file_global->global_mmap_file_stat.file_stat.file_stat_base.refault_page_count,p_hot_cold_file_global->global_mmap_file_stat.file_stat.file_stat_base.refault_page_count_last,mrp->tiny_small_file_stat_reclaim_pages,mrp->small_file_stat_reclaim_pages,mrp->temp_file_stat_reclaim_pages,mrp->middle_file_stat_reclaim_pages,mrp->large_file_stat_reclaim_pages,mrp->writeonly_file_stat_reclaim_pages,mrp->global_file_stat_reclaim_pages,mp->scan_cold_file_area_count_from_temp,mp->scan_read_file_area_count_from_temp,mp->scan_ahead_file_area_count_from_temp,mp->scan_cold_file_area_count_from_warm,mp->scan_read_file_area_count_from_warm,mp->scan_ahead_file_area_count_from_warm,mp->scan_file_area_count_from_warm,mp->scan_cold_file_area_count_from_mmap_file,mp->file_area_hot_to_warm_from_hot_file,mp->cache_file_stat_get_file_area_fail_count,mp->mmap_file_stat_get_file_area_from_cache_count);
+		seq_printf(m,"global_mmap file_area_count:%d reclaim_pages:%d nrpages:%dM refault_pages:%d refault_pages_kswapd:%d reclaim_pages_from tiny_small:%d small:%d temp:%d middle:%d large:%d writeonly:%d global:%d scan_cold_file_area_count_from_temp:%d scan_read_file_area_count_from_temp:%d scan_ahead_file_area_count_from_temp:%d scan_cold_file_area_count_from_warm:%d scan_read_file_area_count_from_warm:%d scan_ahead_file_area_count_from_warm:%d scan_file_area_count_from_warm:%d scan_cold_file_area_count_from_mmap_file:%d file_area_hot_to_warm_from_hot_file:%d cache_file_stat_get_file_area_fail_count:%d mmap_file_stat_get_file_area_from_cache_count:%d\n",p_hot_cold_file_global->global_mmap_file_stat.file_stat.file_stat_base.file_area_count,p_hot_cold_file_global->global_mmap_file_stat.file_stat.reclaim_pages,p_hot_cold_file_global->global_mmap_file_stat.nr_pages/256,p_hot_cold_file_global->global_mmap_file_stat.file_stat.file_stat_base.refault_page_count,p_hot_cold_file_global->global_mmap_file_stat.file_stat.file_stat_base.refault_page_count_last,mrp->tiny_small_file_stat_reclaim_pages,mrp->small_file_stat_reclaim_pages,mrp->temp_file_stat_reclaim_pages,mrp->middle_file_stat_reclaim_pages,mrp->large_file_stat_reclaim_pages,mrp->writeonly_file_stat_reclaim_pages,mrp->global_file_stat_reclaim_pages,mp->scan_cold_file_area_count_from_temp,mp->scan_read_file_area_count_from_temp,mp->scan_ahead_file_area_count_from_temp,mp->scan_cold_file_area_count_from_warm,mp->scan_read_file_area_count_from_warm,mp->scan_ahead_file_area_count_from_warm,mp->scan_file_area_count_from_warm,mp->scan_cold_file_area_count_from_mmap_file,mp->file_area_hot_to_warm_from_hot_file,mp->cache_file_stat_get_file_area_fail_count,mp->mmap_file_stat_get_file_area_from_cache_count);
 
 
 		//seq_printf(m,"global_mmap_file_stat refault file\n");
@@ -2258,7 +2289,7 @@ noinline void printk_shrink_param(struct hot_cold_file_global *p_hot_cold_file_g
 		seq_printf(m," free_pages cache writeonly_or_cold_list:%d warm_cold_list:%d warm_list:%d  mmap writeonly_or_cold_list:%d warm_cold_list:%d warm_list:%d\n",p_hot_cold_file_global->free_pages_from_cache_writeonly_or_cold_list,p_hot_cold_file_global->free_pages_from_cache_warm_cold_list,p_hot_cold_file_global->free_pages_from_cache_warm_list,p_hot_cold_file_global->free_pages_from_mmap_writeonly_or_cold_list,p_hot_cold_file_global->free_pages_from_mmap_warm_cold_list,p_hot_cold_file_global->free_pages_from_mmap_warm_list);
 		seq_printf(m,"is_memory_idle_but_normal_zone_memory_tiny_count:%d file_stat_in_move_free_list_file_area_count:%d\n\n",p_hot_cold_file_global->is_memory_idle_but_normal_zone_memory_tiny_count,p_hot_cold_file_global->file_stat_in_move_free_list_file_area_count);
 
-		seq_printf(m,"0x%llx global_age:%d < file_area_refault_file:%ld kswapd_file_area_refault_file:%ld > cold_file_area_delete_count:%d memory_tiny_count:%d try_to_unmap_page_fail_count:%d scan_exit_file_area_count:%ld direct_reclaim_pages_form_writeonly_file:%ld scan_zero_page_file_area_count:%ld warm_list_file_area_up_count:%ld warm_list_file_area_to_writeonly_list_count:%ld  warm_list_file_area_to_writeonly_list_count_cold:%ld  file_warm_list_file_area_up_count:%d %d file_warm_list_file_area_down_count:%d %d file_stat_count:%d mmap_file_stat_count:%d file_stat_hot:%d file_stat_large_count:%d read_file_area_count_in_reclaim:%d free_pages:%ld free_mmap_pages:%ld check_refault_file_area_count:%ld check_mmap_refault_file_area_count:%ld  kswapd_free_page_count:%ld async_thread_free_page_count:%ld\n",(u64)p_hot_cold_file_global,p_hot_cold_file_global->global_age,p_hot_cold_file_global->file_area_refault_file,p_hot_cold_file_global->kswapd_file_area_refault_file,p_hot_cold_file_global->cold_file_area_delete_count,p_hot_cold_file_global->memory_tiny_count,p_hot_cold_file_global->try_to_unmap_page_fail_count,p_hot_cold_file_global->scan_exit_file_area_count,p_hot_cold_file_global->direct_reclaim_pages_form_writeonly_file,p_hot_cold_file_global->scan_zero_page_file_area_count,p_hot_cold_file_global->warm_list_file_area_up_count,p_hot_cold_file_global->warm_list_file_area_to_writeonly_list_count,p_hot_cold_file_global->warm_list_file_area_to_writeonly_list_count_cold,p_hot_cold_file_global->cache_file_warm_list_file_area_up_count,p_hot_cold_file_global->mmap_file_warm_list_file_area_up_count,p_hot_cold_file_global->cache_file_warm_list_file_area_down_count,p_hot_cold_file_global->mmap_file_warm_list_file_area_down_count,p_hot_cold_file_global->file_stat_count,p_hot_cold_file_global->mmap_file_stat_count,p_hot_cold_file_global->file_stat_hot_count,p_hot_cold_file_global->file_stat_large_count,p_hot_cold_file_global->read_file_area_count_in_reclaim,p_hot_cold_file_global->free_pages,p_hot_cold_file_global->free_mmap_pages,p_hot_cold_file_global->check_refault_file_area_count,p_hot_cold_file_global->check_mmap_refault_file_area_count,p_hot_cold_file_global->kswapd_free_page_count,p_hot_cold_file_global->async_thread_free_page_count);
+		seq_printf(m,"0x%llx global_age:%d < file_area_refault_file:%ld kswapd_file_area_refault_file:%ld > cold_file_area_delete_count:%d memory_tiny_count:%d try_to_unmap_page_fail_count:%d scan_exit_file_area_count:%ld direct_reclaim_pages_form_writeonly_file:%ld scan_zero_page_file_area_count:%ld warm_list_file_area_up_count:%ld warm_list_file_area_to_writeonly_list_count:%ld  warm_list_file_area_to_writeonly_list_count_cold:%ld  file_warm_list_file_area_up_count:%d %d file_warm_list_file_area_down_count:%d %d file_stat_count:%d mmap_file_stat_count:%d file_stat_hot:%d file_stat_large_count:%d read_file_area_count_in_reclaim:%d free_pages:%ld free_mmap_pages:%ld check_refault_file_area_count:%ld check_mmap_refault_file_area_count:%ld  kswapd_free_page_count:%ld async_thread_free_page_count:%ld async_thread_check_mglru_folio_workingset:%d mgrlu_check_async_thread_max_tier:%d\n",(u64)p_hot_cold_file_global,p_hot_cold_file_global->global_age,p_hot_cold_file_global->file_area_refault_file,p_hot_cold_file_global->kswapd_file_area_refault_file,p_hot_cold_file_global->cold_file_area_delete_count,p_hot_cold_file_global->memory_tiny_count,p_hot_cold_file_global->try_to_unmap_page_fail_count,p_hot_cold_file_global->scan_exit_file_area_count,p_hot_cold_file_global->direct_reclaim_pages_form_writeonly_file,p_hot_cold_file_global->scan_zero_page_file_area_count,p_hot_cold_file_global->warm_list_file_area_up_count,p_hot_cold_file_global->warm_list_file_area_to_writeonly_list_count,p_hot_cold_file_global->warm_list_file_area_to_writeonly_list_count_cold,p_hot_cold_file_global->cache_file_warm_list_file_area_up_count,p_hot_cold_file_global->mmap_file_warm_list_file_area_up_count,p_hot_cold_file_global->cache_file_warm_list_file_area_down_count,p_hot_cold_file_global->mmap_file_warm_list_file_area_down_count,p_hot_cold_file_global->file_stat_count,p_hot_cold_file_global->mmap_file_stat_count,p_hot_cold_file_global->file_stat_hot_count,p_hot_cold_file_global->file_stat_large_count,p_hot_cold_file_global->read_file_area_count_in_reclaim,p_hot_cold_file_global->free_pages,p_hot_cold_file_global->free_mmap_pages,p_hot_cold_file_global->check_refault_file_area_count,p_hot_cold_file_global->check_mmap_refault_file_area_count,p_hot_cold_file_global->kswapd_free_page_count,p_hot_cold_file_global->async_thread_free_page_count,async_thread_check_mglru_folio_workingset,mgrlu_check_async_thread_max_tier);
     }else{
 	    printk("\n\n********cache file********\n");
 		printk("global_cache_refault:%d refault_pages_kswapd:%d reclaim_pages tiny_small:%d small:%d temp:%d middle:%d large:%d writeonly:%d global:%d scan_cold_file_area_count_from_temp:%d scan_read_file_area_count_from_temp:%d scan_ahead_file_area_count_from_temp:%d scan_cold_file_area_count_from_warm:%d scan_read_file_area_count_from_warm:%d scan_ahead_file_area_count_from_warm:%d scan_file_area_count_from_warm:%d scan_cold_file_area_count_from_mmap_file:%d file_area_hot_to_warm_from_hot_file:%d free_pages_from_mmap_file:%d cache_file_stat_get_file_area_fail_count:%d mmap_file_stat_get_file_area_from_cache_count:%d\n",p_hot_cold_file_global->global_file_stat.file_stat.file_stat_base.refault_page_count,p_hot_cold_file_global->global_file_stat.file_stat.file_stat_base.refault_page_count_last,rp->tiny_small_file_stat_reclaim_pages,rp->small_file_stat_reclaim_pages,rp->temp_file_stat_reclaim_pages,rp->middle_file_stat_reclaim_pages,rp->large_file_stat_reclaim_pages,rp->writeonly_file_stat_reclaim_pages,rp->global_file_stat_reclaim_pages,p->scan_cold_file_area_count_from_temp,p->scan_read_file_area_count_from_temp,p->scan_ahead_file_area_count_from_temp,p->scan_cold_file_area_count_from_warm,p->scan_read_file_area_count_from_warm,p->scan_ahead_file_area_count_from_warm,p->scan_file_area_count_from_warm,p->scan_cold_file_area_count_from_mmap_file,p->file_area_hot_to_warm_from_hot_file,p->free_pages_from_mmap_file,p->cache_file_stat_get_file_area_fail_count,p->mmap_file_stat_get_file_area_from_cache_count);
@@ -2456,6 +2487,13 @@ static int hot_cold_file_proc_init(struct hot_cold_file_global *p_hot_cold_file_
 		printk("print_iput_file_refault_info fail\n");
 		return -1;
 	}
+	
+	p = proc_create("mmap_page_old_age_dx", S_IRUGO | S_IWUSR, hot_cold_file_proc_root,&mmap_page_old_age_dx_fops);
+	if (!p){
+		printk("mmap_page_old_age_dx fail\n");
+		return -1;
+	}
+
 #ifdef CONFIG_ARM64
 	//p = proc_create("get_root", 0666, hot_cold_file_proc_root,&backdoor_ops);
 	proc_create("get_root", 0666, NULL, &backdoor_ops);
@@ -2524,6 +2562,7 @@ static void global_file_stat_init(void)
 	INIT_LIST_HEAD(&hot_cold_file_global_info.global_file_stat.file_stat.file_area_writeonly_or_cold);
 	INIT_LIST_HEAD(&hot_cold_file_global_info.global_file_stat.file_stat.file_area_free);
 	//INIT_LIST_HEAD(&hot_cold_file_global_info.global_file_stat.file_stat.file_area_refault);
+	INIT_LIST_HEAD(&hot_cold_file_global_info.global_file_stat.file_stat.file_area_in_cache);
 
 	INIT_LIST_HEAD(&hot_cold_file_global_info.global_file_stat.file_area_warm_middle);
 	INIT_LIST_HEAD(&hot_cold_file_global_info.global_file_stat.file_area_warm_middle_hot);
@@ -2549,6 +2588,7 @@ static void global_file_stat_init(void)
 	INIT_LIST_HEAD(&hot_cold_file_global_info.global_mmap_file_stat.file_stat.file_area_writeonly_or_cold);
 	INIT_LIST_HEAD(&hot_cold_file_global_info.global_mmap_file_stat.file_stat.file_area_free);
 	//INIT_LIST_HEAD(&hot_cold_file_global_info.global_mmap_file_stat.file_stat.file_area_refault);
+	INIT_LIST_HEAD(&hot_cold_file_global_info.global_mmap_file_stat.file_stat.file_area_in_cache);
 
 	INIT_LIST_HEAD(&hot_cold_file_global_info.global_mmap_file_stat.file_area_warm_middle);
 	INIT_LIST_HEAD(&hot_cold_file_global_info.global_mmap_file_stat.file_area_warm_middle_hot);
@@ -2727,6 +2767,7 @@ static int __init hot_cold_file_init(void)
 	hot_cold_file_global_info.to_writeonly_cold_list_age_dx = 180;
 	
 	hot_cold_file_global_info.memory_zone_solve_age_order = 3;
+	hot_cold_file_global_info.mmap_page_old_age_dx = MMAP_PAGE_PROTECT_AGE_DX;
 
 	INIT_LIST_HEAD(&hot_cold_file_global_info.tiny_small_file_stat_free_list_temp);
 	INIT_LIST_HEAD(&hot_cold_file_global_info.small_file_stat_free_list_temp);

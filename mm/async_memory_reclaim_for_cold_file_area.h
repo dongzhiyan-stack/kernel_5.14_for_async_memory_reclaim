@@ -9,6 +9,11 @@
 //#define ASYNC_MEMORY_RECLAIM_FILE_AREA_TINY
 //#define FILE_AREA_IN_FREE_KSWAPD_AND_SHADOW
 
+/*mmap page必须得冷却一定的周期差才能老化、回收、再次探测pte access bit*/
+#define MMAP_PAGE_PROTECT_AGE_DX (30)//5分钟
+#define MMAP_PAGE_AROUND_AGE_DX  (18)//3分钟
+#define FILE_STAT_ALREADY_TRAVERSED_AGE_DX  (18)//3分钟
+
 #define CACHE_FILE_DELETE_PROTECT_BIT 0
 #define MMAP_FILE_DELETE_PROTECT_BIT 1
 
@@ -63,8 +68,8 @@
 #define FILE_AREA_CACHE_COUNT 3
 //置1才允许异步内存回收
 #define ASYNC_MEMORY_RECLAIM_ENABLE 0
-//置1说明说明触发了drop_cache，此时禁止异步内存回收线程处理gloabl drop_cache_file_stat_head链表上的file_stat
-#define ASYNC_DROP_CACHES 1
+//内存紧张时，异步内存回收线程尝试多次依然内存紧张，此时主动主动msleep休眠100ms~1s，这期间即便内存紧张，也不再唤醒异步内存回收线程。安卓场景定制
+#define MEMORY_TINY_ASYNC_THREAD_MUST_SLEEP 1
 #define MEMORY_IN_RECLAIM 2
 #define ASYNC_THREAD_SAVE_PANIC_INFO 3
 //异步内存回收周期，单位s
@@ -421,7 +426,7 @@ struct hot_cold_file_area_tree_root
 
 struct file_stat_base
 {
-	char access_process_name[TASK_COMM_LEN];
+	//char access_process_name[TASK_COMM_LEN];
 	/************base***base***base************/
 	struct address_space *mapping;
 	union{
@@ -518,6 +523,8 @@ struct file_stat
 	struct list_head file_area_warm_cold;
 	/*只读的file_area、很长时间未访问的file_area移动到这个链表*/
 	struct list_head file_area_writeonly_or_cold;
+        /*mmap文件的in_cache属性的file_area*/	
+	struct list_head file_area_in_cache;
 
 	/* p_file_area_pos、p_file_area_pos_list_head、temp_head、warm_list_num成员导致file_stat结构体
 	 * 大小增加不少。怎么办？完全可以把这些变量移动到hot_cold_file_global全局结构体，指向异步内存回收线程
@@ -653,7 +660,7 @@ struct memory_reclaim_info_for_one_warm_list{
 	unsigned int scan_file_area_count_in_reclaim;
 	unsigned int scan_zero_page_file_area_count_in_reclaim;
 	unsigned int scan_warm_file_area_count;
-	unsigned int scan_file_area_count_reclaim_fail;
+	unsigned int scan_file_area_count_dirty_or_other;
 	unsigned int reclaim_pages_count;
 };
 struct memory_reclaim_info{
@@ -674,7 +681,7 @@ struct memory_reclaim_info{
 
 	unsigned int scan_other_list_file_area_count;
 	int scan_file_area_max_for_memory_reclaim;
-	unsigned int scan_file_area_count_reclaim_fail;
+	unsigned int scan_file_area_count_dirty_or_other;
 
 	struct memory_reclaim_info_for_one_warm_list  memory_reclaim_info_writeonly_list;
 	struct memory_reclaim_info_for_one_warm_list  memory_reclaim_info_warm_cold_list;
@@ -700,6 +707,17 @@ struct memory_reclaim_info{
 #define SECOND_PAGES_ZONE 1
 #define THIRD_PAGES_ZONE 2
 #define MAX_ZONE (THIRD_PAGES_ZONE + 1)
+/*struct mglru_recliam_param
+{
+    unsigned int reclaim_pages_from_dm_0;
+    unsigned int reclaim_pages_from_dm_1;
+    unsigned int reclaim_pages_from_dm_4;
+    unsigned int reclaim_pages_from_dm_5;
+    unsigned int reclaim_pages_from_dm_54;
+    unsigned int reclaim_pages_from_dm_other;
+    unsigned int ;
+
+}*/
 //热点文件统计信息全局结构体
 struct hot_cold_file_global
 {
@@ -991,6 +1009,10 @@ struct hot_cold_file_global
 	struct list_head file_stat_free_list_temp;
 
 	struct list_head delay_delete_file_area_list;
+
+	unsigned int mmap_page_old_age_dx;
+        /*get_file_area_age_mmap函数里，限定只有遍历file_stat->warm等链表、file_stat->in_cache链表上的file_area，才能list_move移动file_area*/
+	bool safe_list_move_file_area;
 };
 
 
@@ -1156,7 +1178,9 @@ enum file_stat_status{//file_area_state是long类型，只有64个bit位可设�
 	//F_file_stat_in_large_file,
 	//F_file_stat_in_from_small_file,//该文件是从small文件的global small_temp链表移动过来的
 	F_file_stat_in_replaced_file,//file_stat_tiny_small或file_stat_small转成更大的文件时，老的file_stat被标记replaced
+	
 	F_file_stat_in_move_free_list_file_area,
+	F_file_stat_in_already_traversed,
 	F_file_stat_max_index = F_file_stat_in_move_free_list_file_area,
 	//F_file_stat_lock,
 	//F_file_stat_lock_not_block,//这个bit位置1，说明inode在删除的，但是获取file_stat锁失败
@@ -1313,6 +1337,7 @@ FILE_STATUS_BASE(tiny_small_to_tail)
 FILE_STATUS_BASE(file_area_in_tmp_list)
 FILE_STATUS_BASE(move_free_list_file_area)
 FILE_STATUS_BASE(metadata_file)
+FILE_STATUS_BASE(already_traversed)
 
 
 /*设置/清除file_stat状态使用test_and_set_bit/clear_bit，是异步内存回收1.0版本的产物，现在不再需要。
@@ -1817,9 +1842,9 @@ inline static void is_cold_file_area_reclaim_support_fs(struct address_space *ma
 {
 	if(SUPPORT_FS_ALL == hot_cold_file_global_info.support_fs_type){
 		if(sb->s_type){
-			if(0 == strcmp(sb->s_type->name,"ext4") || 0 == strcmp(sb->s_type->name,"xfs") || 0 == strcmp(sb->s_type->name,"f2fs")){
+			if(0 == strcmp(sb->s_type->name,"f2fs") || 0 == strcmp(sb->s_type->name,"xfs") || 0 == strcmp(sb->s_type->name,"ext4")){//erofs不支持会crash
 				set_mapping_reserved_for_file_stat(mapping,SUPPORT_FILE_AREA_INIT_OR_DELETE);
-				//test_and_set_bit(ASYNC_MEMORY_RECLAIM_ENABLE, &async_memory_reclaim_status);
+				test_and_set_bit(ASYNC_MEMORY_RECLAIM_ENABLE, &async_memory_reclaim_status);
 			}
 			//mapping->rh_reserved1 = SUPPORT_FILE_AREA_INIT_OR_DELETE;
 		}
@@ -2876,6 +2901,7 @@ inline static struct file_stat_base *file_stat_alloc_and_init_other(struct addre
 		INIT_LIST_HEAD(&p_file_stat->file_area_warm_hot);
 		INIT_LIST_HEAD(&p_file_stat->file_area_warm_cold);
 		INIT_LIST_HEAD(&p_file_stat->file_area_writeonly_or_cold);
+		INIT_LIST_HEAD(&p_file_stat->file_area_in_cache);
 		
 		INIT_LIST_HEAD(&p_file_stat_base->file_area_temp);
 		/*mmap文件需要p_file_stat->file_area_free_temp暂存参与内存回收的file_area，不能注释掉*/
